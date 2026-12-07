@@ -114,7 +114,7 @@ watch(() => props.open, (val) => {
     hasMore.value = true
     inputText.value = ''
   }
-})
+}, { immediate: true })
 </script>
 
 <template>

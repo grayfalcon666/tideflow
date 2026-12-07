@@ -1,22 +1,25 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { computed, defineAsyncComponent, ref, onMounted } from 'vue'
+import { isAxiosError } from 'axios'
 import { useRoute, useRouter } from 'vue-router'
 import VideoPlayer from '../components/video/VideoPlayer.vue'
 import VideoPlayerContainer from '../components/video/VideoPlayerContainer.vue'
 import VideoDetailHeader from '../components/video/VideoDetailHeader.vue'
 import VideoMetaSection from '../components/video/VideoMetaSection.vue'
 import VideoCommentPreview from '../components/video/VideoCommentPreview.vue'
-import CommentDrawer from '../components/comment/CommentDrawer.vue'
-import NotePanel from '../components/note/NotePanel.vue'
-import LearnPanel from '../components/learn/LearnPanel.vue'
 import { useVideoControls } from '../composables/useVideoControls'
 import * as videoService from '../services/video'
+import { useAuthStore } from '../stores/auth'
 import * as noteService from '../services/note'
 import * as historyApi from '../services/history'
 import { useInteractionStore } from '../stores/interaction'
 import type { VideoDetail, RawNote } from '../types'
 import TFIcon from '../components/common/TFIcon.vue'
 
+const CommentDrawer = defineAsyncComponent(() => import('../components/comment/CommentDrawer.vue'))
+const NotePanel = defineAsyncComponent(() => import('../components/note/NotePanel.vue'))
+const LearnPanel = defineAsyncComponent(() => import('../components/learn/LearnPanel.vue'))
+const authStore = useAuthStore()
 const route = useRoute()
 const router = useRouter()
 const video = ref<VideoDetail | null>(null)
@@ -30,23 +33,30 @@ const videoPlayerRef = ref<InstanceType<typeof VideoPlayer>>()
 const playerCurrentTime = ref(0)
 const playerNoteTimestamps = ref<number[]>([])
 
+const mediaRatio = ref<number>()
+const playerRatio = computed(() => {
+  const { width, height } = video.value ?? {}
+  const ratio = mediaRatio.value ?? (width && height && width > 0 && height > 0 ? width / height : 16 / 9)
+  return Math.min(2.4, Math.max(9 / 16, ratio))
+})
+
+const setMediaDimensions = (width: number, height: number) => {
+  mediaRatio.value = width / height
+}
+
 const { isMuted } = useVideoControls((key) => {
   if (key === 'c' || key === 'C') {
     showDrawer.value = true
   }
 })
 
-const handleViewReported = async (videoId: number) => {
-  if (!videoId) return
+const handleViewReported = async (id: number) => {
+  if (!id || !authStore.isLoggedIn) return
   try {
-    await videoService.recordView(videoId)
-  } catch {}
-}
-
-const handleCompletionReported = async (videoId: number) => {
-  if (!videoId) return
-  try {
-    await videoService.recordView(videoId)
+    const { data } = (await videoService.recordView(id)).data
+    if (video.value?.video_id === id && typeof data?.view_count === 'number') {
+      video.value.view_count = Math.max(video.value.view_count ?? 0, data.view_count)
+    }
   } catch {}
 }
 
@@ -67,7 +77,7 @@ const handleNoteSeek = (timestamp: number) => {
 
 const fetchNoteTimestamps = async () => {
   try {
-    const resp = await noteService.getNotes(videoId, '0', 200)
+    const resp = await noteService.getNotes(videoId, undefined, 50)
     const items = (resp.data.data?.items ?? []) as RawNote[]
     playerNoteTimestamps.value = items.map((n: RawNote) => n.timestamp)
   } catch {}
@@ -94,17 +104,21 @@ const fetchVideo = async () => {
     } else {
       error.value = '视频不存在或已删除'
     }
-  } catch {
-    error.value = '视频不存在或已删除'
+  } catch (err) {
+    error.value = isAxiosError(err) && err.response?.status === 404 ? '视频不存在或已删除' : '暂时无法加载视频'
   } finally {
     loading.value = false
   }
 }
 
-onMounted(async () => {
+const retryVideo = async () => {
+  loading.value = true
+  error.value = ''
   await fetchVideo()
-  fetchNoteTimestamps()
-})
+  if (video.value && authStore.isLoggedIn) void fetchNoteTimestamps()
+}
+
+onMounted(retryVideo)
 </script>
 
 <template>
@@ -122,28 +136,28 @@ onMounted(async () => {
     <div v-else-if="error" class="error-state">
       <TFIcon name="error_outline" :size="48" color="#ef4444" />
       <p>{{ error }}</p>
+      <q-btn flat no-caps label="重试" @click="retryVideo" />
       <q-btn flat no-caps label="返回首页" @click="router.push('/')" />
     </div>
 
     <template v-else-if="video">
       <VideoDetailHeader :title="video.title" @back="router.back()" />
 
-      <VideoPlayerContainer :fixedRatio="true">
+      <VideoPlayerContainer class="detail-media" :style="{ '--detail-media-ratio': playerRatio }">
         <VideoPlayer
           ref="videoPlayerRef"
           :src="video.play_url"
           :poster="video.cover_url"
           :muted="isMuted"
           :autoPlay="true"
-          :width="video.width"
-          :height="video.height"
           :duration="video.duration"
           :videoId="videoId"
           :noteTimestamps="playerNoteTimestamps"
           @viewReported="handleViewReported(videoId)"
-          @completionReported="handleCompletionReported(videoId)"
+          @completionReported="handleViewReported(videoId)"
           @historyReported="handleHistoryReported"
           @timeupdate="handleTimeUpdate"
+          @dimensions="setMediaDimensions"
         />
       </VideoPlayerContainer>
 
@@ -173,6 +187,7 @@ onMounted(async () => {
       />
 
       <CommentDrawer
+        v-if="showDrawer"
         :open="showDrawer"
         :videoId="videoId"
         mode="dialog"
@@ -180,6 +195,7 @@ onMounted(async () => {
       />
 
       <NotePanel
+        v-if="showNotePanel"
         :open="showNotePanel"
         :videoId="videoId"
         :currentTime="playerCurrentTime"
@@ -189,6 +205,7 @@ onMounted(async () => {
       />
 
       <LearnPanel
+        v-if="showLearnPanel"
         :open="showLearnPanel"
         :videoId="videoId"
         :videoPlayerRef="videoPlayerRef"
@@ -206,6 +223,17 @@ onMounted(async () => {
   display: flex;
   flex-direction: column;
   background: var(--bg-base);
+}
+
+.detail-media {
+  --detail-media-max-height: min(62svh, 540px);
+  width: min(calc(100% - 2 * var(--space-4)), 960px, calc(var(--detail-media-max-height) * var(--detail-media-ratio)));
+  aspect-ratio: var(--detail-media-ratio);
+  flex: 0 0 auto;
+  align-self: center;
+  margin: var(--space-3) 0;
+  border-radius: var(--radius-lg);
+  overflow: hidden;
 }
 
 .note-entry {

@@ -1,17 +1,21 @@
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted } from 'vue'
+import { defineAsyncComponent, ref, onMounted, onUnmounted } from 'vue'
 import VideoPlayerContainer from '../video/VideoPlayerContainer.vue'
 import VideoPlayer from '../video/VideoPlayer.vue'
 import SlideAuthorBar from './SlideAuthorBar.vue'
 import SlideInfoBar from './SlideInfoBar.vue'
 import SlideActionBar from './SlideActionBar.vue'
-import CommentDrawer from '../comment/CommentDrawer.vue'
-import NotePanel from '../note/NotePanel.vue'
-import LearnPanel from '../learn/LearnPanel.vue'
+
+const CommentDrawer = defineAsyncComponent(() => import('../comment/CommentDrawer.vue'))
+
+const NotePanel = defineAsyncComponent(() => import('../note/NotePanel.vue'))
+
+const LearnPanel = defineAsyncComponent(() => import('../learn/LearnPanel.vue'))
 
 defineProps<{
   item: any
   active: boolean
+  warmNext?: boolean
   muted?: boolean
   noteTimestamps?: number[]
   noteCount?: number
@@ -25,11 +29,15 @@ defineProps<{
   learnVideoId?: number
 }>()
 
+const player = ref<InstanceType<typeof VideoPlayer> | null>(null)
+defineExpose({ getPlayer: () => player.value })
+
 const emit = defineEmits<{
   (e: 'openComments', videoId: number): void
   (e: 'openNotes', videoId: number): void
   (e: 'share', videoId: number): void
   (e: 'timeupdate'): void
+  (e: 'playing'): void
   (e: 'openLearn', videoId: number): void
   (e: 'closeComments'): void
   (e: 'closeNotes'): void
@@ -77,17 +85,18 @@ onUnmounted(() => {
     <div class="slide-left">
       <VideoPlayerContainer class="slide-player-container">
         <VideoPlayer
+          ref="player"
+          :preload="active || warmNext ? 'auto' : 'metadata'"
           :src="item?.play_url ?? ''"
           :poster="item?.cover_url ?? ''"
           :muted="muted"
           :autoPlay="active"
-          :width="item?.width"
-          :height="item?.height"
           :duration="item?.duration"
           :videoId="item?.video_id"
           :noteTimestamps="noteTimestamps"
           :visible="playerVisible"
           @timeupdate="emit('timeupdate')"
+          @play="emit('playing')"
           @viewReported="emit('viewReported')"
           @historyReported="(vid) => emit('historyReported', vid)"
         />

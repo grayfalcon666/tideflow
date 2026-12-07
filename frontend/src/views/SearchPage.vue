@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch, onMounted } from 'vue'
+import { ref, watch, computed, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import * as searchService from '../services/search'
 import type { VideoItem } from '../types'
@@ -13,100 +13,103 @@ const query = ref((route.query.q as string) || '')
 const activeTab = ref<'videos' | 'users'>('videos')
 const videoSort = ref<'popularity' | 'create_time'>('popularity')
 
-// Video state
-const videos = ref<VideoItem[]>([])
-const videoPage = ref(1)
-const videoHasMore = ref(true)
-const videoTotal = ref(0)
-const videoLoading = ref(false)
+const submittedQuery = computed(() => typeof route.query.q === 'string' ? route.query.q.trim() : '')
 
-// User state
-const users = ref<SearchUserItem[]>([])
-const userPage = ref(1)
-const userHasMore = ref(true)
-const userTotal = ref(0)
-const userLoading = ref(false)
+type SearchPage<T> = { items: T[]; total: number; has_more: boolean }
+const createSearch = <T,>(request: (q: string, page: number, signal: AbortSignal) => Promise<SearchPage<T> | null>) => {
+  const items = ref<T[]>([])
+  const total = ref(0)
+  const hasMore = ref(false)
+  const loading = ref(false)
+  const error = ref(false)
+  const loaded = ref(false)
+  let page = 1
+  let controller: AbortController | undefined
 
-const searchVideos = async (reset = false) => {
-  if (!query.value.trim()) return
-  if (videoLoading.value) return
-  videoLoading.value = true
-  try {
-    if (reset) {
-      videos.value = []
-      videoPage.value = 1
-      videoHasMore.value = true
-    }
-    const resp = await searchService.searchVideos(query.value.trim(), videoSort.value, 'desc', videoPage.value, 20)
-    const d = resp.data.data
-    if (!d) return
-    if (reset) {
-      videos.value = d.items ?? []
-    } else {
-      videos.value.push(...(d.items ?? []))
-    }
-    videoTotal.value = d.total
-    videoHasMore.value = d.has_more
-    if (d.has_more) videoPage.value++
-  } catch {} finally {
-    videoLoading.value = false
+  const reset = () => {
+    controller?.abort()
+    controller = undefined
+    items.value = []
+    total.value = 0
+    hasMore.value = false
+    loading.value = false
+    error.value = false
+    loaded.value = false
+    page = 1
   }
+
+  const load = async () => {
+    if (!submittedQuery.value || loading.value || (loaded.value && !hasMore.value)) return
+    const current = new AbortController()
+    controller = current
+    loading.value = true
+    error.value = false
+    try {
+      const data = await request(submittedQuery.value, page, current.signal)
+      if (current.signal.aborted || !data) return
+      items.value = [...items.value, ...(data.items ?? [])] as typeof items.value
+      total.value = data.total
+      hasMore.value = data.has_more
+      loaded.value = true
+      page++
+    } catch {
+      if (!current.signal.aborted) error.value = true
+    } finally {
+      if (controller === current) loading.value = false
+    }
+  }
+
+  return { items, total, hasMore, loading, loaded, error, load, reset }
 }
 
-const searchUsers = async (reset = false) => {
-  if (!query.value.trim()) return
-  if (userLoading.value) return
-  userLoading.value = true
-  try {
-    if (reset) {
-      users.value = []
-      userPage.value = 1
-      userHasMore.value = true
-    }
-    const resp = await searchService.searchUsers(query.value.trim(), userPage.value, 20)
-    const d = resp.data.data
-    if (!d) return
-    if (reset) {
-      users.value = d.items ?? []
-    } else {
-      users.value.push(...(d.items ?? []))
-    }
-    userTotal.value = d.total
-    userHasMore.value = d.has_more
-    if (d.has_more) userPage.value++
-  } catch {} finally {
-    userLoading.value = false
-  }
-}
+const videoSearch = createSearch<VideoItem>(async (q, page, signal) =>
+  (await searchService.searchVideos(q, videoSort.value, 'desc', page, 20, signal)).data.data ?? null,
+)
+const userSearch = createSearch<SearchUserItem>(async (q, page, signal) =>
+  (await searchService.searchUsers(q, page, 20, signal)).data.data ?? null,
+)
+const { items: videos, total: videoTotal, hasMore: videoHasMore, loading: videoLoading, error: videoError, load: searchVideos } = videoSearch
+const { items: users, total: userTotal, hasMore: userHasMore, loading: userLoading, error: userError, load: searchUsers } = userSearch
+
+const searchForTab = () => activeTab.value === 'videos' ? videoSearch : userSearch
+const writeQuery = () => router.replace({ query: { ...route.query, q: query.value.trim() || undefined } })
 
 const doSearch = () => {
-  const q = query.value.trim()
-  if (!q) return
-  router.replace({ query: { q } })
-  if (activeTab.value === 'videos') {
-    searchVideos(true)
+  if (query.value.trim() !== submittedQuery.value) {
+    void writeQuery()
   } else {
-    searchUsers(true)
+    searchForTab().reset()
+    void searchForTab().load()
   }
 }
 
 const onKeydown = (e: KeyboardEvent) => {
-  if (e.key === 'Enter') doSearch()
+  if (e.key === 'Enter' && !e.isComposing) doSearch()
 }
 
 const switchTab = (tab: 'videos' | 'users') => {
   activeTab.value = tab
-  if (tab === 'videos' && videos.value.length === 0 && query.value.trim()) {
-    searchVideos(true)
-  } else if (tab === 'users' && users.value.length === 0 && query.value.trim()) {
-    searchUsers(true)
-  }
+  if (!searchForTab().loaded.value) void searchForTab().load()
 }
 
 const onSortChange = (sort: 'popularity' | 'create_time') => {
+  if (videoSort.value === sort) return
   videoSort.value = sort
-  searchVideos(true)
+  videoSearch.reset()
+  void searchVideos()
 }
+
+watch(submittedQuery, (q) => {
+  query.value = q
+  videoSearch.reset()
+  userSearch.reset()
+  if (q) void searchForTab().load()
+}, { immediate: true })
+
+onUnmounted(() => {
+  videoSearch.reset()
+  userSearch.reset()
+})
 
 const formatCount = (n: number) => {
   if (n >= 10000) return `${(n / 10000).toFixed(1)}w`
@@ -114,19 +117,6 @@ const formatCount = (n: number) => {
   return String(n)
 }
 
-onMounted(() => {
-  if (query.value.trim()) {
-    searchVideos(true)
-  }
-})
-
-// Sync query from URL
-watch(() => route.query.q, (val) => {
-  if (val && val !== query.value) {
-    query.value = val as string
-    doSearch()
-  }
-})
 </script>
 
 <template>
@@ -145,7 +135,7 @@ watch(() => route.query.q, (val) => {
           @keydown="onKeydown"
           autofocus
         />
-        <button v-if="query" class="clear-btn" @click="query = ''">
+        <button v-if="query" class="clear-btn" @click="query = ''; doSearch()">
           <TFIcon name="close" :size="18" />
         </button>
       </div>
@@ -188,7 +178,11 @@ watch(() => route.query.q, (val) => {
 
     <!-- Video results -->
     <template v-if="activeTab === 'videos'">
-      <div v-if="!videos.length && !videoLoading && query.trim()" class="empty-state">
+      <div v-if="videoError" class="empty-state">
+        <p>搜索失败</p>
+        <button class="search-btn" @click="searchVideos()">重试</button>
+      </div>
+      <div v-else-if="!videos.length && !videoLoading && submittedQuery" class="empty-state">
         <TFIcon name="search_off" :size="64" color="var(--text-secondary)" />
         <p>未找到相关视频</p>
       </div>
@@ -218,14 +212,18 @@ watch(() => route.query.q, (val) => {
         <q-spinner color="accent" size="32px" />
       </div>
       <div v-if="!videoHasMore && videos.length" class="no-more">没有更多了</div>
-      <div v-if="videoHasMore && videos.length && !videoLoading" class="load-more" @click="searchVideos()">
+      <div v-if="videoHasMore && videos.length && !videoLoading && !videoError" class="load-more" @click="searchVideos()">
         加载更多
       </div>
     </template>
 
     <!-- User results -->
     <template v-if="activeTab === 'users'">
-      <div v-if="!users.length && !userLoading && query.trim()" class="empty-state">
+      <div v-if="userError" class="empty-state">
+        <p>搜索失败</p>
+        <button class="search-btn" @click="searchUsers()">重试</button>
+      </div>
+      <div v-else-if="!users.length && !userLoading && submittedQuery" class="empty-state">
         <TFIcon name="search_off" :size="64" color="var(--text-secondary)" />
         <p>未找到相关用户</p>
       </div>
@@ -238,7 +236,7 @@ watch(() => route.query.q, (val) => {
           @click="router.push(`/u/${user.id}`)"
         >
           <div class="user-avatar">
-            <img v-if="user.avatar_url" :src="user.avatar_url" />
+            <img v-if="user.avatar_url" :src="user.avatar_url" loading="lazy" alt="" />
             <div v-else class="avatar-placeholder">
               {{ user.username.charAt(0).toUpperCase() }}
             </div>
@@ -255,7 +253,7 @@ watch(() => route.query.q, (val) => {
         <q-spinner color="accent" size="32px" />
       </div>
       <div v-if="!userHasMore && users.length" class="no-more">没有更多了</div>
-      <div v-if="userHasMore && users.length && !userLoading" class="load-more" @click="searchUsers()">
+      <div v-if="userHasMore && users.length && !userLoading && !userError" class="load-more" @click="searchUsers()">
         加载更多
       </div>
     </template>

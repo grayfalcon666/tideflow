@@ -9,6 +9,7 @@ import (
 	"strconv"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 
 	infraredis "tideflow/infra/redis"
 	"tideflow/internal/middleware"
@@ -201,9 +202,6 @@ func (h *VideoHandler) GetVideo(c *gin.Context) {
 	isLiked := false
 	isFollowing := false
 
-	// Read view count from Redis (fallback DB)
-	viewCount, _ := h.video.GetViewCount(c.Request.Context(), video.ID)
-
 	response.Success(c, gin.H{
 		"id":                  video.ID,
 		"author":              authorData,
@@ -217,7 +215,7 @@ func (h *VideoHandler) GetVideo(c *gin.Context) {
 		"create_time":         video.CreateTime,
 		"likes_count":         video.LikesCount,
 		"comment_count":       video.CommentCount,
-		"view_count":          viewCount,
+		"view_count":          video.ViewCount,
 		"popularity":          video.Popularity,
 		"tags":                tags,
 		"is_liked":            isLiked,
@@ -336,9 +334,16 @@ func (h *VideoHandler) RecordView(c *gin.Context) {
 		return
 	}
 
-	h.video.RecordView(c.Request.Context(), req.VideoID, userID)
-
-	response.Success(c, nil)
+	count, err := h.video.RecordView(c.Request.Context(), req.VideoID, userID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		response.NotFound(c, "video not found")
+		return
+	}
+	if err != nil {
+		response.InternalServerError(c, err)
+		return
+	}
+	response.Success(c, gin.H{"view_count": count})
 }
 
 // @Summary 初始化切片上传

@@ -1,5 +1,5 @@
 import api from './api'
-import type { ApiResponse, UserInfo, UserProfile } from '../types'
+import type { FollowUser, ApiResponse, UserInfo, UserProfile } from '../types'
 
 export const getMe = () =>
   api.get<ApiResponse<UserInfo>>('/users/me')
@@ -20,13 +20,13 @@ export const unfollow = (id: number) =>
   api.delete<ApiResponse<void>>(`/users/${id}/follow`)
 
 export const getFollowing = (id: number, cursor?: string, limit = 20) =>
-  api.get<ApiResponse<{ items: UserInfo[]; next_cursor: string | null; has_more: boolean }>>(
+  api.get<ApiResponse<{ items: FollowUser[]; next_cursor: string | null; has_more: boolean }>>(
     `/users/${id}/following`,
     { params: { cursor, limit } }
   )
 
 export const getFollowers = (id: number, cursor?: string, limit = 20) =>
-  api.get<ApiResponse<{ items: UserInfo[]; next_cursor: string | null; has_more: boolean }>>(
+  api.get<ApiResponse<{ items: FollowUser[]; next_cursor: string | null; has_more: boolean }>>(
     `/users/${id}/followers`,
     { params: { cursor, limit } }
   )

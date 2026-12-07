@@ -18,8 +18,7 @@ const props = withDefaults(defineProps<{
   poster?: string
   muted?: boolean
   autoPlay?: boolean
-  width?: number
-  height?: number
+  preload?: 'none' | 'metadata' | 'auto'
   duration?: number
   videoId?: number
   noteTimestamps?: number[]
@@ -37,6 +36,7 @@ const emit = defineEmits<{
   completionReported: []
   historyReported: [videoId: number]
   timeupdate: []
+  dimensions: [width: number, height: number]
 }>()
 
 // Tracking flags - reset when src changes
@@ -104,14 +104,6 @@ const formatTime = (seconds: number) => {
   return `${m}:${s.toString().padStart(2, '0')}`
 }
 
-// Aspect ratio for CSS aspect-ratio property
-const cssAspectRatio = computed(() => {
-  if (props.width && props.height && props.width > 0 && props.height > 0) {
-    return `${props.width} / ${props.height}`
-  }
-  return '16 / 9' // default
-})
-
 // Show skeleton until video first frame or poster loads
 const showSkeleton = ref(true)
 
@@ -135,7 +127,7 @@ watch(isMuted, (val) => {
 })
 
 const play = () => {
-  videoEl.value?.play().catch(() => {})
+  if (props.src) videoEl.value?.play().catch(() => {})
 }
 
 const showIndicator = () => {
@@ -298,13 +290,12 @@ const handleTouchMove = (e: TouchEvent) => {
   if (!duration.value) return
   const dx = e.touches[0].clientX - seekStartX
   const dy = e.touches[0].clientY - seekTouchStartY
-  // If it's more vertical than horizontal, skip seek
-  if (Math.abs(dy) > Math.abs(dx) && Math.abs(dy) > 10) return
-  if (Math.abs(dx) > 10) {
+  if (!isDragging) {
+    if (Math.abs(dx) <= 10 || Math.abs(dx) <= Math.abs(dy)) return
     isDragging = true
-    // Stop the event from reaching the progress bar input
-    e.preventDefault()
   }
+  if (e.cancelable) e.preventDefault()
+
   // 1px = 0.5s of seek
   const delta = Math.round(dx * 0.5)
   seekDelta.value = delta
@@ -330,41 +321,41 @@ const handleTouchEnd = () => {
   setTimeout(() => { isDragging = false }, 0)
 }
 
-watch(
-  () => [props.src, props.autoPlay] as const,
-  ([newSrc, newAutoPlay]) => {
-    if (newSrc) {
-      showPoster.value = true
-      isPlaying.value = false
-      viewReported.value = false
-      completionReported.value = false
-      historyReported.value = false
-      hasPlayed.value = false
-      if (newAutoPlay) {
-        setTimeout(() => play(), 100)
-      }
-    }
-  }
-)
+const cancelTouchSeek = () => {
+  isDragging = false
+  seekDelta.value = 0
+  showSeekIndicator.value = false
+}
 
-// Pause when autoPlay is withdrawn (video scrolled out of view)
-watch(() => props.autoPlay, (autoPlay) => {
-  if (!autoPlay && videoEl.value && !videoEl.value.paused) {
-    videoEl.value.pause()
-    isPlaying.value = false
-  }
+watch(() => props.src, () => {
+  showPoster.value = true
+  showSkeleton.value = true
+  isPlaying.value = false
+  viewReported.value = false
+  completionReported.value = false
+  historyReported.value = false
+  hasPlayed.value = false
+  currentTime.value = 0
+  duration.value = 0
+  buffered.value = 0
 })
 
-onMounted(() => {
-  if (props.autoPlay && props.src) {
-    setTimeout(() => play(), 100)
-  }
+watch([() => props.src, () => props.autoPlay], () => {
+  if (props.autoPlay) play()
+  else pause()
+}, { flush: 'post' })
 
+const syncFullscreen = () => {
+  isFullscreen.value = document.fullscreenElement === videoContainerRef.value
+}
+
+onMounted(() => {
   const video = videoEl.value
   if (video) {
     video.addEventListener('loadedmetadata', () => {
       duration.value = video.duration
       volume.value = video.volume
+      if (video.videoWidth && video.videoHeight) emit('dimensions', video.videoWidth, video.videoHeight)
     })
     // Fallback: durationchange fires even if loadedmetadata was missed
     video.addEventListener('durationchange', () => {
@@ -421,12 +412,12 @@ onMounted(() => {
     })
   }
 
-  document.addEventListener('fullscreenchange', () => {
-    isFullscreen.value = !!document.fullscreenElement
-  })
+  document.addEventListener('fullscreenchange', syncFullscreen)
+  if (props.autoPlay) play()
 })
 
 onUnmounted(() => {
+  document.removeEventListener('fullscreenchange', syncFullscreen)
   if (hideControlsTimer) clearTimeout(hideControlsTimer)
   if (indicatorTimer) clearTimeout(indicatorTimer)
   if (clickTimer) clearTimeout(clickTimer)
@@ -439,15 +430,15 @@ onUnmounted(() => {
   <div
     ref="videoContainerRef"
     class="video-player"
-    :style="{ aspectRatio: '16 / 9' }"
     @touchstart="handleTouchStart"
     @touchmove="handleTouchMove"
     @touchend="handleTouchEnd"
+    @touchcancel="cancelTouchSeek"
     @mouseenter="showControls = true"
     @mouseleave="isPlaying && (showControls = false)"
   >
     <!-- Aspect-ratio skeleton shown before video loads -->
-    <div v-if="showSkeleton" class="video-skeleton">
+    <div v-if="showSkeleton && !poster" class="video-skeleton">
       <div class="skeleton-shimmer" />
     </div>
 
@@ -457,6 +448,7 @@ onUnmounted(() => {
       :poster="poster"
       :muted="isMuted"
       :playsinline="true"
+      :preload="preload"
       class="video-el"
     />
     <img v-if="showPoster && poster" :src="poster" class="poster-img" alt="cover" />
@@ -602,6 +594,7 @@ onUnmounted(() => {
   align-items: center;
   justify-content: center;
   overflow: hidden;
+  container-type: inline-size;
 }
 
 .video-skeleton {
@@ -845,6 +838,12 @@ onUnmounted(() => {
     height: 4px;
     border-radius: 2px;
   }
+}
+
+@container (max-width: 240px) {
+  .video-controls { padding-inline: 4px; }
+  .controls-inner, .progress-area { gap: 3px; }
+  .progress-area .time-label:last-child { display: none; }
 }
 
 .progress-track {

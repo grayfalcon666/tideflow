@@ -43,6 +43,8 @@ export interface UserInfo {
   created_at: number
 }
 
+export type FollowUser = Pick<UserInfo, 'id' | 'username' | 'avatar_url' | 'is_big_v'>
+
 export interface UserProfile extends UserInfo {
   is_following: boolean
   is_following_me: boolean

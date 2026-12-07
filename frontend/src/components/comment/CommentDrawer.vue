@@ -172,7 +172,7 @@ watch(() => props.open, (val) => {
     replyingTo.value = null
     inputText.value = ''
   }
-})
+}, { immediate: true })
 </script>
 
 <template>

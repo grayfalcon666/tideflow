@@ -60,107 +60,50 @@ const normalizeVideos = (items: RawVideoItem[]): VideoItem[] =>
 
 export type FeedTab = 'latest' | 'following'
 
+const newPage = () => ({
+  items: [] as VideoItem[],
+  cursor: null as string | null,
+  loading: false,
+  loaded: false,
+  refreshedAt: 0,
+  hasMore: true,
+  error: false,
+})
+
 export const useFeedStore = defineStore('feed', () => {
-  const latestItems = ref<VideoItem[]>([])
-  const followingItems = ref<VideoItem[]>([])
-  const latestCursor = ref<string | null>(null)
-  const followingCursor = ref<string | null>(null)
-  const latestHasMore = ref(true)
-  const followingHasMore = ref(true)
-  const latestLoading = ref(false)
-  const followingLoading = ref(false)
+  const pages = ref({ latest: newPage(), following: newPage() })
 
-  const loadLatest = async (reset = false) => {
-    if (latestLoading.value) return
-    latestLoading.value = true
+  const loadPage = async (tab: FeedTab, reset = false) => {
+    const page = pages.value[tab]
+    if (page.loading || (!reset && !page.hasMore)) return
+    page.loading = true
+    page.error = false
     try {
-      if (reset) {
-        latestItems.value = []
-        latestCursor.value = null
-        latestHasMore.value = true
-      }
-      const resp = await feedService.getLatest(
-        latestCursor.value ?? undefined,
-        10
-      )
-      const d = resp.data.data
-      if (!d) return
-      const newItems = normalizeVideos(d.items as unknown as RawVideoItem[])
-      if (reset) {
-        latestItems.value = newItems
-      } else {
-        latestItems.value.push(...newItems)
-      }
-      latestCursor.value = d.next_cursor
-      latestHasMore.value = d.has_more ?? false
+      const fetchPage = tab === 'latest' ? feedService.getLatest : feedService.getFollowing
+      const { data } = (await fetchPage(reset ? undefined : page.cursor ?? undefined, 10)).data
+      if (!data) throw new Error('Missing feed page')
+      const items = normalizeVideos(data.items as unknown as RawVideoItem[])
+      const previous = reset ? [] : page.items
+      const seen = new Set(previous.map(item => item.video_id))
+      page.items = [...previous, ...items.filter(item => {
+        if (seen.has(item.video_id)) return false
+        seen.add(item.video_id)
+        return true
+      })]
+      page.cursor = data.next_cursor
+      page.hasMore = Boolean(data.has_more && data.next_cursor)
+      page.loaded = true
+      if (!page.refreshedAt || reset) page.refreshedAt = Date.now()
+    } catch {
+      page.error = true
     } finally {
-      latestLoading.value = false
+      page.loading = false
     }
   }
 
-  const loadFollowing = async (reset = false) => {
-    if (followingLoading.value) return
-    followingLoading.value = true
-    try {
-      if (reset) {
-        followingItems.value = []
-        followingCursor.value = null
-        followingHasMore.value = true
-      }
-      const resp = await feedService.getFollowing(
-        followingCursor.value ?? undefined,
-        10
-      )
-      const d = resp.data.data
-      if (!d) return
-      const newItems = normalizeVideos(d.items as unknown as RawVideoItem[])
-      if (reset) {
-        followingItems.value = newItems
-      } else {
-        followingItems.value.push(...newItems)
-      }
-      followingCursor.value = d.next_cursor
-      followingHasMore.value = d.has_more ?? false
-    } finally {
-      followingLoading.value = false
-    }
+  const resetFollowing = () => {
+    pages.value.following = newPage()
   }
 
-  const loadMore = async (tab: FeedTab) => {
-    if (tab === 'latest') {
-      if (!latestHasMore.value || latestLoading.value) return
-      latestLoading.value = true
-      try {
-        const resp = await feedService.getLatest(latestCursor.value ?? undefined, 10)
-        const d = resp.data.data
-        if (!d) return
-        latestItems.value.push(...normalizeVideos(d.items as unknown as RawVideoItem[]))
-        latestCursor.value = d.next_cursor
-        latestHasMore.value = d.has_more ?? false
-      } finally {
-        latestLoading.value = false
-      }
-    } else {
-      if (!followingHasMore.value || followingLoading.value) return
-      followingLoading.value = true
-      try {
-        const resp = await feedService.getFollowing(followingCursor.value ?? undefined, 10)
-        const d = resp.data.data
-        if (!d) return
-        followingItems.value.push(...normalizeVideos(d.items as unknown as RawVideoItem[]))
-        followingCursor.value = d.next_cursor
-        followingHasMore.value = d.has_more ?? false
-      } finally {
-        followingLoading.value = false
-      }
-    }
-  }
-
-  return {
-    latestItems, followingItems,
-    latestCursor, followingCursor,
-    latestHasMore, followingHasMore,
-    latestLoading, followingLoading,
-    loadLatest, loadFollowing, loadMore,
-  }
+  return { pages, loadPage, resetFollowing }
 })

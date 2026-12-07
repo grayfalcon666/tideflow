@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
-import type { UserProfile, UserInfo } from '../../types'
+import { reactive, ref, watch } from 'vue'
+import type { UserProfile, UserInfo, FollowUser } from '../../types'
 import { useRouter } from 'vue-router'
 import * as userService from '../../services/user'
 import * as videoService from '../../services/video'
@@ -18,15 +18,20 @@ const emit = defineEmits<{
 const router = useRouter()
 const authStore = useAuthStore()
 
+type SocialList = {
+  items: FollowUser[]
+  cursor: string | null
+  loading: boolean
+  loaded: boolean
+  hasMore: boolean
+  error: boolean
+}
+const newSocialList = (): SocialList => ({
+  items: [], cursor: null, loading: false, loaded: false, hasMore: true, error: false,
+})
 const followingMenuOpen = ref(false)
-const followingUsers = ref<UserInfo[]>([])
-const followingLoading = ref(false)
-let followingLoaded = false
-
 const followersMenuOpen = ref(false)
-const followersUsers = ref<UserInfo[]>([])
-const followersLoading = ref(false)
-let followersLoaded = false
+const social = reactive({ following: newSocialList(), followers: newSocialList() })
 
 // Edit dialog
 const editDialogOpen = ref(false)
@@ -52,7 +57,7 @@ const onAvatarFileChange = async (e: Event) => {
     if (url) {
       await userService.updateMe({ avatar_url: url })
       authStore.fetchMe()
-      emit('updated', { ...props.user, avatar_url: url } as any)
+      emit('updated', { ...props.user, avatar_url: url })
     }
   } catch (err: any) {
     console.error('[Avatar] 上传失败:', err?.response?.data ?? err.message)
@@ -81,7 +86,7 @@ const saveEdit = async () => {
     if (editUsername.value !== props.user.username) {
       await userService.updateUsername(editUsername.value)
     }
-    authStore.fetchMe()
+    void authStore.fetchMe()
     editDialogOpen.value = false
   } catch (err: any) {
     console.error('[EditDialog] 请求失败:', err?.response?.data ?? err.message)
@@ -90,41 +95,36 @@ const saveEdit = async () => {
   }
 }
 
-const loadFollowing = async () => {
-  if (followingLoaded) return
-  followingLoaded = true
-  followingLoading.value = true
+const loadSocial = async (kind: 'following' | 'followers', more = false) => {
+  const list = social[kind]
+  if (list.loading || (list.loaded && (!more || !list.hasMore))) return
+  list.loading = true
+  list.error = false
   try {
-    const resp = await userService.getFollowing(props.user.id)
-    const d = resp.data.data
-    if (d) followingUsers.value = d.items ?? []
+    const fetchPage = kind === 'following' ? userService.getFollowing : userService.getFollowers
+    const { data } = (await fetchPage(props.user.id, list.cursor ?? undefined)).data
+    list.items.push(...(data?.items ?? []).filter(Boolean))
+    list.cursor = data?.next_cursor ?? null
+    list.hasMore = Boolean(data?.has_more && list.cursor)
+    list.loaded = true
   } catch {
-    followingLoaded = false
+    list.error = true
   } finally {
-    followingLoading.value = false
+    list.loading = false
   }
 }
 
-const loadFollowers = async () => {
-  if (followersLoaded) return
-  followersLoaded = true
-  followersLoading.value = true
-  try {
-    const resp = await userService.getFollowers(props.user.id)
-    const d = resp.data.data
-    if (d) followersUsers.value = d.items ?? []
-  } catch {
-    followersLoaded = false
-  } finally {
-    followersLoading.value = false
-  }
-}
+watch(() => props.user.follower_count, () => {
+  social.followers = newSocialList()
+  if (followersMenuOpen.value) void loadSocial('followers')
+})
 
 const goToUser = (id: number) => {
   router.push(`/u/${id}`)
 }
 
-const formatCount = (n: number) => {
+const formatCount = (value?: number | null) => {
+  const n = value ?? 0
   if (n >= 10000) return `${(n / 10000).toFixed(1)}w`
   if (n >= 1000) return `${(n / 1000).toFixed(1)}k`
   return String(n)
@@ -169,7 +169,7 @@ const formatCount = (n: number) => {
             no-caps
             class="stats-btn"
             v-model="followingMenuOpen"
-            @update:model-value="(open: boolean) => open && loadFollowing()"
+            @update:model-value="(open: boolean) => open && loadSocial('following')"
             dropdown-icon=""
           >
             <template #label>
@@ -178,12 +178,16 @@ const formatCount = (n: number) => {
             </template>
             <q-list class="following-dropdown">
               <div class="dropdown-header">关注列表</div>
-              <div v-if="followingLoading" class="dropdown-loading">
+              <div v-if="social.following.loading" class="dropdown-loading">
                 <q-spinner color="accent" size="24px" />
               </div>
-              <div v-else-if="!followingUsers.length" class="dropdown-empty">暂无关注</div>
+              <div v-else-if="social.following.error" class="dropdown-empty">
+                加载失败
+                <q-btn flat dense no-caps label="重试" @click="loadSocial('following', true)" />
+              </div>
+              <div v-else-if="social.following.loaded && !social.following.items.length" class="dropdown-empty">暂无关注</div>
               <q-item
-                v-for="u in followingUsers"
+                v-for="u in social.following.items"
                 :key="u.id"
                 clickable
                 v-close-popup
@@ -202,6 +206,10 @@ const formatCount = (n: number) => {
                   <q-item-label>{{ u.username }}</q-item-label>
                 </q-item-section>
               </q-item>
+              <q-btn
+                v-if="social.following.loaded && social.following.hasMore && !social.following.loading && !social.following.error"
+                flat dense no-caps label="加载更多" @click="loadSocial('following', true)"
+              />
             </q-list>
           </q-btn-dropdown>
           <q-btn-dropdown
@@ -210,7 +218,7 @@ const formatCount = (n: number) => {
             no-caps
             class="stats-btn"
             v-model="followersMenuOpen"
-            @update:model-value="(open: boolean) => open && loadFollowers()"
+            @update:model-value="(open: boolean) => open && loadSocial('followers')"
             dropdown-icon=""
           >
             <template #label>
@@ -219,12 +227,16 @@ const formatCount = (n: number) => {
             </template>
             <q-list class="following-dropdown">
               <div class="dropdown-header">粉丝列表</div>
-              <div v-if="followersLoading" class="dropdown-loading">
+              <div v-if="social.followers.loading" class="dropdown-loading">
                 <q-spinner color="accent" size="24px" />
               </div>
-              <div v-else-if="!followersUsers.length" class="dropdown-empty">暂无粉丝</div>
+              <div v-else-if="social.followers.error" class="dropdown-empty">
+                加载失败
+                <q-btn flat dense no-caps label="重试" @click="loadSocial('followers', true)" />
+              </div>
+              <div v-else-if="social.followers.loaded && !social.followers.items.length" class="dropdown-empty">暂无粉丝</div>
               <q-item
-                v-for="u in followersUsers"
+                v-for="u in social.followers.items"
                 :key="u.id"
                 clickable
                 v-close-popup
@@ -243,6 +255,10 @@ const formatCount = (n: number) => {
                   <q-item-label>{{ u.username }}</q-item-label>
                 </q-item-section>
               </q-item>
+              <q-btn
+                v-if="social.followers.loaded && social.followers.hasMore && !social.followers.loading && !social.followers.error"
+                flat dense no-caps label="加载更多" @click="loadSocial('followers', true)"
+              />
             </q-list>
           </q-btn-dropdown>
         </div>

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"time"
 
+	goredis "github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 
 	infraredis "tideflow/infra/redis"
@@ -158,7 +159,12 @@ func (s *VideoService) GetVideoByID(ctx context.Context, id uint) (*models.Video
 	if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && video == nil) {
 		return nil, ErrVideoNotFound
 	}
-	return video, err
+	if err != nil || video.DeletedAt.Valid {
+		return video, err
+	}
+	detail := *video
+	refreshVideoCounters(ctx, s.repo, s.cache.GetRedis(), []*models.Video{&detail})
+	return &detail, nil
 }
 
 func (s *VideoService) GetVideosByIDs(ctx context.Context, ids []uint) ([]*models.Video, error) {
@@ -273,23 +279,28 @@ func (s *VideoService) GetAccountByID(ctx context.Context, id uint) (*models.Acc
 
 const viewLimitTTL = 30 * time.Minute
 
-func (s *VideoService) RecordView(ctx context.Context, videoID uint, userID uint) (bool, error) {
+func (s *VideoService) RecordView(ctx context.Context, videoID uint, userID uint) (int64, error) {
 	rdb := s.cache.GetRedis()
 
-	// 半小时限流：SETNX limit:view:{user_id}:{video_id}
+	// Check and seed the counter before taking the view limit, so a failed
+	// initialization does not prevent a subsequent valid view from being counted.
+	current, err := s.GetViewCount(ctx, videoID)
+	if err != nil {
+		return 0, err
+	}
 	limitKey := infraredis.ViewLimit(userID, videoID)
 	set, err := rdb.SetNX(ctx, limitKey, "1", viewLimitTTL).Result()
 	if err != nil {
-		return false, err
+		return 0, err
 	}
-
-	// 返回 0 说明半小时内已记录过，静默丢弃
 	if !set {
-		return false, nil
+		return current, nil
 	}
 
-	// 播放量 INCR（仅 Redis，不操作 DB）
-	rdb.Incr(ctx, infraredis.ViewCount(videoID))
+	count, err := rdb.Incr(ctx, infraredis.ViewCount(videoID)).Result()
+	if err != nil {
+		return 0, err
+	}
 
 	// 发布热度增量事件（播放量权重 +1）
 	if s.mq != nil {
@@ -302,33 +313,39 @@ func (s *VideoService) RecordView(ctx context.Context, videoID uint, userID uint
 		s.mq.Publish(ctx, "video.popularity.events", "video.popularity.update", popEvent)
 	}
 
-	return true, nil
+	return count, nil
 }
 
-// GetViewCount returns the view count for a video. Reads from Redis first; falls back to DB and backfills.
+// GetViewCount reads Redis first and seeds a missing counter from MySQL.
 func (s *VideoService) GetViewCount(ctx context.Context, videoID uint) (int64, error) {
 	rdb := s.cache.GetRedis()
 	key := infraredis.ViewCount(videoID)
-
-	val, err := rdb.Get(ctx, key).Int64()
+	count, err := rdb.Get(ctx, key).Int64()
 	if err == nil {
-		return val, nil
+		return count, nil
+	}
+	if !errors.Is(err, goredis.Nil) {
+		return 0, err
 	}
 
-	// Redis miss: read from DB and backfill
 	video, err := s.repo.GetVideoByID(ctx, videoID)
 	if err != nil {
 		return 0, err
 	}
-
-	rdb.Set(ctx, key, video.ViewCount, 0)
+	seeded, err := rdb.SetNX(ctx, key, video.ViewCount, 0).Result()
+	if err != nil {
+		return 0, err
+	}
+	if !seeded {
+		return rdb.Get(ctx, key).Int64()
+	}
 	return video.ViewCount, nil
 }
 
 // InitViewCount initializes the Redis view count for a newly published video.
 func (s *VideoService) InitViewCount(ctx context.Context, videoID uint) {
 	rdb := s.cache.GetRedis()
-	rdb.Set(ctx, infraredis.ViewCount(videoID), 0, 0)
+	rdb.SetNX(ctx, infraredis.ViewCount(videoID), 0, 0)
 }
 
 func generateFilename(orig string) string {

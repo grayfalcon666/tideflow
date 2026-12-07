@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
 import { useQuasar } from 'quasar'
-import type { UserInfo } from '../../types'
+import type { FollowUser } from '../../types'
 import * as userService from '../../services/user'
 import * as messageService from '../../services/message'
 import { useAuthStore } from '../../stores/auth'
@@ -20,7 +20,7 @@ const emit = defineEmits<{ sent: [] }>()
 const $q = useQuasar()
 const authStore = useAuthStore()
 
-const friends = ref<UserInfo[]>([])
+const friends = ref<FollowUser[]>([])
 const selectedIds = ref<Set<number>>(new Set())
 const loading = ref(false)
 const sending = ref(false)
@@ -29,7 +29,7 @@ const loadFriends = async () => {
   if (!authStore.accountId) return
   loading.value = true
   try {
-    const resp = await userService.getFollowing(authStore.accountId, undefined, 200)
+    const resp = await userService.getFollowing(authStore.accountId, undefined, 50)
     const d = resp.data.data
     if (d) friends.value = d.items ?? []
   } catch {

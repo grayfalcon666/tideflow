@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
+import { useRouter } from 'vue-router'
+import { useAuthStore } from '../../stores/auth'
 import * as userService from '../../services/user'
 import { useInteractionStore } from '../../stores/interaction'
 
@@ -8,6 +10,10 @@ const props = defineProps<{
   isFollowingMe?: boolean
 }>()
 
+const emit = defineEmits<{ changed: [following: boolean] }>()
+const router = useRouter()
+const authStore = useAuthStore()
+const pending = ref(false)
 const interactionStore = useInteractionStore()
 const following = computed(() => interactionStore.isFollowing(props.userId))
 const isMutual = computed(() => following.value && props.isFollowingMe)
@@ -19,16 +25,26 @@ const followLabel = computed(() => {
 })
 
 const toggle = async () => {
+  if (pending.value) return
+  if (!authStore.isLoggedIn) {
+    void router.push({ path: '/account', query: { redirect: router.currentRoute.value.fullPath } })
+    return
+  }
+  const userId = props.userId
   const was = following.value
-  interactionStore.toggleFollow(props.userId)
+  pending.value = true
+  interactionStore.syncFollow(userId, !was)
   try {
     if (was) {
-      await userService.unfollow(props.userId)
+      await userService.unfollow(userId)
     } else {
-      await userService.follow(props.userId)
+      await userService.follow(userId)
     }
+    emit('changed', !was)
   } catch {
-    interactionStore.toggleFollow(props.userId)
+    if (authStore.isLoggedIn) interactionStore.syncFollow(userId, was)
+  } finally {
+    pending.value = false
   }
 }
 </script>
@@ -37,6 +53,7 @@ const toggle = async () => {
   <q-btn
     no-caps
     :label="followLabel"
+    :loading="pending"
     :class="['follow-btn', { 'follow-btn--following': following || isMutual }]"
     @click="toggle"
   />

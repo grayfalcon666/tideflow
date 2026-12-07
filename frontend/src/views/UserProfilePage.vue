@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { useQuasar } from 'quasar'
+import { isAxiosError } from 'axios'
 import UserInfoCard from '../components/user/UserInfoCard.vue'
 import FollowButton from '../components/user/FollowButton.vue'
 import TFIcon from '../components/common/TFIcon.vue'
@@ -10,7 +10,7 @@ import UserLikedTab from '../components/user/UserLikedTab.vue'
 import UserSettingsTab from '../components/user/UserSettingsTab.vue'
 import UserHabitTab from '../components/user/UserHabitTab.vue'
 import * as userService from '../services/user'
-import type { UserProfile, VideoItem } from '../types'
+import type { UserProfile, UserInfo } from '../types'
 import { useAuthStore } from '../stores/auth'
 import { useInteractionStore } from '../stores/interaction'
 
@@ -18,7 +18,7 @@ const route = useRoute()
 const router = useRouter()
 const authStore = useAuthStore()
 const interactionStore = useInteractionStore()
-const $q = useQuasar()
+const profileError = ref('')
 
 // 安全获取用户 ID，无效则重定向
 const userId = computed(() => {
@@ -39,34 +39,42 @@ const isMe = computed(() => authStore.accountId === userId.value)
 const fetchProfile = async () => {
   const id = userId.value
   if (!id) {
-    $q.notify({ color: 'red-8', textColor: 'white', message: '无效的用户ID', position: 'top' })
-    router.push('/')
+    profileError.value = '无效的用户 ID'
+    loading.value = false
     return
   }
 
   loading.value = true
+  profileError.value = ''
   try {
     const resp = await userService.getUser(id)
     const d = resp.data.data
     if (d) {
       profile.value = d
       // 同步关注状态到 interaction store
-      if (d.is_following) {
-        interactionStore.syncFollow(d.id)
-      }
+      interactionStore.syncFollow(d.id, d.is_following ?? false)
     } else {
       throw new Error('用户不存在')
     }
   } catch (error) {
-    console.error('获取用户资料失败', error)
-    $q.notify({ color: 'red-8', textColor: 'white', message: '用户不存在或网络错误', position: 'top' })
-    router.push('/')
+    profileError.value = isAxiosError(error) && error.response?.status === 404
+      ? '用户不存在' : '暂时无法加载用户资料'
   } finally {
     loading.value = false
   }
 }
 
-onMounted(() => fetchProfile())
+const updateProfile = (user: UserInfo) => {
+  if (profile.value) profile.value = { ...profile.value, ...user }
+}
+
+const updateFollowerCount = (following: boolean) => {
+  if (profile.value) {
+    profile.value.follower_count = Math.max(0, (profile.value.follower_count ?? 0) + (following ? 1 : -1))
+  }
+}
+
+onMounted(fetchProfile)
 </script>
 
 <template>
@@ -75,11 +83,16 @@ onMounted(() => fetchProfile())
       <q-spinner color="accent" size="48px" />
     </div>
 
+    <div v-else-if="profileError" class="loading-state" role="status">
+      <p>{{ profileError }}</p>
+      <q-btn flat no-caps label="重试" @click="fetchProfile" />
+    </div>
+
     <template v-else-if="profile">
       <UserInfoCard
         :user="profile"
         :isMe="isMe"
-        @updated="() => authStore.fetchMe()"
+        @updated="updateProfile"
       />
 
       <div v-if="!isMe" class="profile-follow-btn">
@@ -87,6 +100,7 @@ onMounted(() => fetchProfile())
           v-if="userId !== null"
           :userId="userId"
           :isFollowingMe="profile?.is_following_me ?? false"
+          @changed="updateFollowerCount"
         />
         <button class="message-btn" @click="router.push(`/messages/${userId}`)">
           <TFIcon name="chat_bubble" :size="18" />

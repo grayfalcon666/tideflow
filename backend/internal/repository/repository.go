@@ -102,6 +102,13 @@ func (r *Repository) GetVideosByIDs(ctx context.Context, ids []uint) ([]*models.
 	return videos, err
 }
 
+func (r *Repository) GetVideoCounters(ctx context.Context, ids []uint) ([]models.Video, error) {
+	var counters []models.Video
+	err := r.db.WithContext(ctx).Select("id", "likes_count", "comment_count", "view_count").
+		Where("id IN ?", ids).Find(&counters).Error
+	return counters, err
+}
+
 func (r *Repository) GetVideosByAuthor(ctx context.Context, authorID uint, before time.Time, limit int) ([]*models.Video, error) {
 	var videos []*models.Video
 	query := r.db.WithContext(ctx).Where("author_id = ? AND deleted_at IS NULL", authorID)
@@ -120,6 +127,21 @@ func (r *Repository) GetLatestVideos(ctx context.Context, before time.Time, limi
 	}
 	err := query.Order("create_time DESC").Limit(limit).Find(&videos).Error
 	return videos, err
+}
+
+// LatestVideoPage selects the stable ordering keys without loading video bodies.
+func (r *Repository) LatestVideoPage(ctx context.Context, before time.Time, beforeID uint, limit int) ([]models.Video, error) {
+	var page []models.Video
+	query := r.db.WithContext(ctx).Model(&models.Video{}).Select("id", "create_time")
+	if !before.IsZero() {
+		if beforeID > 0 {
+			query = query.Where("(create_time < ? OR (create_time = ? AND id < ?))", before, before, beforeID)
+		} else {
+			query = query.Where("create_time < ?", before)
+		}
+	}
+	err := query.Order("create_time DESC, id DESC").Limit(limit).Find(&page).Error
+	return page, err
 }
 
 func (r *Repository) GetPopularVideos(ctx context.Context, offset, limit int) ([]*models.Video, error) {
@@ -563,48 +585,24 @@ func (r *Repository) GetVideoAuthors(ctx context.Context, videoIDs []uint) (map[
 }
 
 func (r *Repository) GetFollowingWithCursor(ctx context.Context, followerID uint, cursor int64, limit int) ([]*models.Account, error) {
-	var accounts []*models.Account
-
-	var vloggerIDs []uint
-	err := r.db.WithContext(ctx).Model(&models.Social{}).
-		Where("follower_id = ?", followerID).
-		Pluck("vlogger_id", &vloggerIDs).Error
-	if err != nil {
-		return nil, err
-	}
-
-	if len(vloggerIDs) == 0 {
-		return accounts, nil
-	}
-
-	query := r.db.WithContext(ctx).Where("id IN ?", vloggerIDs)
-	if cursor > 0 {
-		query = query.Where("id < ?", cursor)
-	}
-	err = query.Order("id DESC").Limit(limit).Find(&accounts).Error
-	return accounts, err
+	ids := r.db.WithContext(ctx).Model(&models.Social{}).Select("vlogger_id").
+		Where("follower_id = ? AND status = 1", followerID)
+	return r.getSocialAccounts(ctx, ids, cursor, limit)
 }
 
 func (r *Repository) GetFollowersWithCursor(ctx context.Context, vloggerID uint, cursor int64, limit int) ([]*models.Account, error) {
+	ids := r.db.WithContext(ctx).Model(&models.Social{}).Select("follower_id").
+		Where("vlogger_id = ? AND status = 1", vloggerID)
+	return r.getSocialAccounts(ctx, ids, cursor, limit)
+}
+
+func (r *Repository) getSocialAccounts(ctx context.Context, ids *gorm.DB, cursor int64, limit int) ([]*models.Account, error) {
 	var accounts []*models.Account
-
-	var followerIDs []uint
-	err := r.db.WithContext(ctx).Model(&models.Social{}).
-		Where("vlogger_id = ? AND status = 1", vloggerID).
-		Pluck("follower_id", &followerIDs).Error
-	if err != nil {
-		return nil, err
-	}
-
-	if len(followerIDs) == 0 {
-		return accounts, nil
-	}
-
-	query := r.db.WithContext(ctx).Where("id IN ?", followerIDs)
+	query := r.db.WithContext(ctx).Where("id IN (?)", ids)
 	if cursor > 0 {
 		query = query.Where("id < ?", cursor)
 	}
-	err = query.Order("id DESC").Limit(limit).Find(&accounts).Error
+	err := query.Order("id DESC").Limit(limit).Find(&accounts).Error
 	return accounts, err
 }
 

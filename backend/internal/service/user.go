@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"tideflow/internal/models"
 	"tideflow/internal/mq"
 	"tideflow/internal/repository"
 )
@@ -19,9 +20,9 @@ var (
 )
 
 type UserService struct {
-	repo        *repository.Repository
-	bigVThresh  int
-	mq          *mq.MQ
+	repo       *repository.Repository
+	bigVThresh int
+	mq         *mq.MQ
 }
 
 func NewUserService(repo *repository.Repository, bigVThresh int, mqInstance *mq.MQ) *UserService {
@@ -34,7 +35,7 @@ type UserProfile struct {
 	AvatarURL      string `json:"avatar_url"`
 	Bio            string `json:"bio"`
 	FollowerCount  int    `json:"follower_count"`
-	FollowingCount int64  `json:"following_count,omitempty"`
+	FollowingCount int64  `json:"following_count"`
 	IsBigV         bool   `json:"is_big_v,omitempty"`
 	LikesPublic    bool   `json:"likes_public"`
 	IsFollowing    bool   `json:"is_following,omitempty"`
@@ -66,7 +67,22 @@ func (s *UserService) GetUserByID(ctx context.Context, id uint) (*UserProfile, e
 	if err != nil {
 		return nil, err
 	}
-	followingCount, _ := s.repo.CountFollowing(ctx, id)
+	return s.profileForAccount(ctx, acc)
+}
+
+func (s *UserService) GetUserByUsername(ctx context.Context, username string) (*UserProfile, error) {
+	acc, err := s.repo.GetAccountByUsername(ctx, username)
+	if err != nil {
+		return nil, err
+	}
+	return s.profileForAccount(ctx, acc)
+}
+
+func (s *UserService) profileForAccount(ctx context.Context, acc *models.Account) (*UserProfile, error) {
+	followingCount, err := s.repo.CountFollowing(ctx, acc.ID)
+	if err != nil {
+		return nil, fmt.Errorf("count following for account %d: %w", acc.ID, err)
+	}
 	return &UserProfile{
 		ID:             acc.ID,
 		Username:       acc.Username,
@@ -76,22 +92,6 @@ func (s *UserService) GetUserByID(ctx context.Context, id uint) (*UserProfile, e
 		FollowingCount: followingCount,
 		IsBigV:         acc.FollowerCount >= s.bigVThresh,
 		LikesPublic:    acc.LikesPublic,
-	}, nil
-}
-
-func (s *UserService) GetUserByUsername(ctx context.Context, username string) (*UserProfile, error) {
-	acc, err := s.repo.GetAccountByUsername(ctx, username)
-	if err != nil {
-		return nil, err
-	}
-	return &UserProfile{
-		ID:            acc.ID,
-		Username:      acc.Username,
-		AvatarURL:     acc.AvatarURL,
-		Bio:           acc.Bio,
-		FollowerCount: acc.FollowerCount,
-		IsBigV:        acc.FollowerCount >= s.bigVThresh,
-		LikesPublic:   acc.LikesPublic,
 	}, nil
 }
 
@@ -269,7 +269,7 @@ func (s *UserService) GetSocialCounts(ctx context.Context, userID uint) (map[str
 		return nil, err
 	}
 	return map[string]int64{
-		"follower_count": followers,
+		"follower_count":  followers,
 		"following_count": following,
 	}, nil
 }

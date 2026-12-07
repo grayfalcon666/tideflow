@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -31,45 +32,39 @@ func NewFeedService(repo *repository.Repository, cache *infraredis.Cache, rdb *g
 
 func (s *FeedService) ListLatest(ctx context.Context, cursor string, limit int) ([]*models.Video, *string, bool, error) {
 	var before time.Time
-	if cursor != "" {
-		ts, err := strconv.ParseInt(cursor, 10, 64)
-		if err == nil {
-			before = time.UnixMilli(ts)
+	var beforeID uint
+	if stamp, id, ok := strings.Cut(cursor, ":"); ok {
+		ns, timeErr := strconv.ParseInt(stamp, 10, 64)
+		videoID, idErr := strconv.ParseUint(id, 10, strconv.IntSize)
+		if timeErr == nil && idErr == nil {
+			before, beforeID = time.Unix(0, ns), uint(videoID)
 		}
+	} else if ms, err := strconv.ParseInt(cursor, 10, 64); err == nil {
+		before = time.UnixMilli(ms)
 	}
 
-	ids, err := s.rdb.ZRevRange(ctx, infraredis.FeedGlobal(), 0, int64(limit-1)).Result()
-	if err != nil || len(ids) == 0 {
-		videos, err := s.repo.GetLatestVideos(ctx, before, limit+1)
-		if err == nil {
-			s.enrichWithAccountData(ctx, videos)
-		}
-		return videos, nil, false, err
-	}
-
-	videoIDs := make([]uint, len(ids))
-	for i, idStr := range ids {
-		id, _ := strconv.ParseUint(idStr, 10, 64)
-		videoIDs[i] = uint(id)
-	}
-
-	videos, err := s.cache.GetVideoByIDs(ctx, videoIDs)
+	page, err := s.repo.LatestVideoPage(ctx, before, beforeID, limit+1)
 	if err != nil {
 		return nil, nil, false, err
 	}
-
-	videos = slices.DeleteFunc(videos, func(v *models.Video) bool { return v == nil })
-	hasMore := len(videos) > limit
-	if hasMore {
-		videos = videos[:limit]
-	}
-
+	hasMore := len(page) > limit
 	var nextCursor *string
-	if hasMore && len(videos) > 0 {
-		nc := strconv.FormatInt(videos[len(videos)-1].CreateTime.UnixMilli(), 10)
-		nextCursor = &nc
+	if hasMore {
+		page = page[:limit]
+		last := page[len(page)-1]
+		next := fmt.Sprintf("%d:%d", last.CreateTime.UnixNano(), last.ID)
+		nextCursor = &next
 	}
 
+	ids := make([]uint, len(page))
+	for i, video := range page {
+		ids[i] = video.ID
+	}
+	videos, err := s.cache.GetVideoByIDs(ctx, ids)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	videos = slices.DeleteFunc(videos, func(v *models.Video) bool { return v == nil })
 	s.enrichWithAccountData(ctx, videos)
 	return videos, nextCursor, hasMore, nil
 }
@@ -131,6 +126,7 @@ func (s *FeedService) ListPopular(ctx context.Context, offset, limit int, window
 			n := strconv.Itoa(offset + limit)
 			next = &n
 		}
+		applyLiveViewCounts(ctx, s.rdb, videos)
 		s.enrichWithAccountData(ctx, videos)
 		return videos, next, hasMore, nil
 	}
@@ -147,6 +143,7 @@ func (s *FeedService) ListPopular(ctx context.Context, offset, limit int, window
 		return nil, nil, false, err
 	}
 
+	refreshVideoCounters(ctx, s.repo, s.rdb, videos)
 	s.enrichWithAccountData(ctx, videos)
 	next := strconv.Itoa(offset + limit)
 	return videos, &next, true, nil
@@ -154,8 +151,11 @@ func (s *FeedService) ListPopular(ctx context.Context, offset, limit int, window
 
 func (s *FeedService) ListByFollowing(ctx context.Context, userID uint, cursor string, limit int) ([]*models.Video, *string, bool, error) {
 	followingIDs, err := s.repo.GetFollowingIDs(ctx, userID)
-	if err != nil || len(followingIDs) == 0 {
-		return nil, nil, false, nil
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if len(followingIDs) == 0 {
+		return []*models.Video{}, nil, false, nil
 	}
 
 	var before time.Time

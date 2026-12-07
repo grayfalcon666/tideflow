@@ -65,6 +65,7 @@ func migrate(db *gorm.DB) error {
 
 	// 复合索引：加速 Timeline 回源和热门排序查询
 	indexes := []string{
+		"CREATE INDEX idx_videos_latest ON videos (deleted_at, create_time, id)",
 		"CREATE INDEX idx_videos_author_create ON videos (author_id, create_time)",
 		"CREATE INDEX idx_videos_likes_count_id ON videos (likes_count, id)",
 		"CREATE INDEX idx_videos_popularity_time_id ON videos (popularity, create_time)",

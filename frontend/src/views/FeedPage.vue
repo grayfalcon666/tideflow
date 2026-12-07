@@ -8,6 +8,7 @@ import ShareMenu from '../components/video/ShareMenu.vue'
 import BottomNav from '../components/layout/BottomNav.vue'
 import { useVideoControls } from '../composables/useVideoControls'
 import { useFeedStore, type FeedTab } from '../stores/feed'
+import { useAuthStore } from '../stores/auth'
 import { useSettingsStore } from '../stores/settings'
 import * as noteService from '../services/note'
 import * as videoService from '../services/video'
@@ -15,6 +16,7 @@ import * as historyApi from '../services/history'
 import type { VideoItem, RawNote } from '../types'
 
 const router = useRouter()
+const authStore = useAuthStore()
 const feedStore = useFeedStore()
 const settingsStore = useSettingsStore()
 
@@ -23,6 +25,7 @@ const onResize = () => { isMobile.value = window.innerWidth < 1024 }
 
 const activeTab = ref<FeedTab>('latest')
 const activeIndex = ref(0)
+const playingVideoId = ref<number | null>(null)
 const commentDrawerOpen = ref(false)
 const commentVideoId = ref(0)
 const shareMenuOpen = ref(false)
@@ -36,31 +39,27 @@ const learnPanelOpen = ref(false)
 const learnVideoId = ref(0)
 const feedPlayerTime = ref(0)
 const noteTimestampsMap = ref<Record<number, number[]>>({})
+let noteFetchTimer: ReturnType<typeof setTimeout> | undefined
 let timePollTimer: ReturnType<typeof setInterval> | null = null
 let pendingRestoreIndex = 0
 
-const items = computed(() =>
-  activeTab.value === 'latest' ? feedStore.latestItems : feedStore.followingItems
-)
-const hasMore = computed(() =>
-  activeTab.value === 'latest' ? feedStore.latestHasMore : feedStore.followingHasMore
-)
-const isLoading = computed(() =>
-  activeTab.value === 'latest' ? feedStore.latestLoading : feedStore.followingLoading
-)
-
-const loadData = (reset = false) => {
-  if (activeTab.value === 'latest') {
-    feedStore.loadLatest(reset)
-  } else {
-    feedStore.loadFollowing(reset)
-  }
+const page = computed(() => feedStore.pages[activeTab.value])
+const items = computed(() => page.value.items)
+const loadData = (reset = false) => void feedStore.loadPage(activeTab.value, reset)
+const loadMore = () => {
+  if (!page.value.error) loadData()
 }
 
 const onTabChange = (tab: FeedTab) => {
+  if (activeTab.value === tab) return
+  if (tab === 'following' && !authStore.isLoggedIn) {
+    void router.push({ path: '/account', query: { redirect: '/' } })
+    return
+  }
   activeTab.value = tab
   activeIndex.value = 0
-  loadData(true)
+  void nextTick(() => swiperRef.value?.scrollToIndex(0))
+  if (!page.value.loaded) loadData(true)
 }
 
 const swiperRef = ref()
@@ -77,9 +76,9 @@ const noteCount = computed(() => {
 })
 
 const fetchFeedNoteTimestamps = async (videoId: number) => {
-  if (noteTimestampsMap.value[videoId]) return
+  if (!authStore.isLoggedIn || noteTimestampsMap.value[videoId]) return
   try {
-    const resp = await noteService.getNotes(videoId, '0', 200)
+    const resp = await noteService.getNotes(videoId, undefined, 50)
     const rawItems = (resp.data.data?.items ?? []) as RawNote[]
     noteTimestampsMap.value[videoId] = rawItems.map((n: RawNote) => n.timestamp)
   } catch {}
@@ -182,15 +181,10 @@ watch(notePanelOpen, (val) => {
   }
 })
 
-watch(activeIndex, () => {
-  const id = items.value[activeIndex.value]?.video_id
-  if (id) {
-    fetchFeedNoteTimestamps(id)
-  }
-  if (notePanelOpen.value && noteVideoId.value) {
-    if (id && id !== noteVideoId.value) {
-      noteVideoId.value = id
-    }
+watch(() => items.value[activeIndex.value]?.video_id, (id) => {
+  clearTimeout(noteFetchTimer)
+  if (id && authStore.isLoggedIn) {
+    noteFetchTimer = setTimeout(() => void fetchFeedNoteTimestamps(id), 250)
   }
 })
 
@@ -202,8 +196,7 @@ watch(() => items.value.length, (len) => {
     pendingRestoreIndex = 0
     // 确保 swiper 滚动到正确位置，同时暂停非活跃播放器
     nextTick(() => {
-      swiperRef.value?.scrollToIndex?.(idx)
-      setTimeout(() => pauseAllExcept(idx), 200)
+      swiperRef.value?.scrollToIndex(idx)
     })
   }
 })
@@ -228,22 +221,17 @@ watch(activeIndex, (newIdx, oldIdx) => {
     notePanelOpen.value = false
     learnPanelOpen.value = false
   }
-  if (newIdx >= items.value.length - 3 && hasMore.value && !isLoading.value) {
-    feedStore.loadMore(activeTab.value)
-  }
-  // Pause all except current
-  pauseAllExcept(newIdx)
-  const currPlayer = getPlayerAtIndex(newIdx)
-  currPlayer?.play()
+  if (newIdx >= items.value.length - 3) loadMore()
 })
 
 onMounted(() => {
   // 恢复上次刷到的位置 —— 先记录目标位置，等数据加载完再跳转
   if (settingsStore.rememberPosition && settingsStore.lastActiveIndex > 0) {
-    activeTab.value = settingsStore.lastActiveTab
+    activeTab.value = settingsStore.lastActiveTab === 'following' && !authStore.isLoggedIn
+      ? 'latest' : settingsStore.lastActiveTab
     pendingRestoreIndex = settingsStore.lastActiveIndex
   }
-  loadData()
+  if (!page.value.loaded || Date.now() - page.value.refreshedAt > 30_000) loadData(true)
   window.addEventListener('keydown', onKeyDown)
 
   window.addEventListener('resize', onResize)
@@ -259,39 +247,25 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  clearTimeout(noteFetchTimer)
   pauseAllPlayers()
   window.removeEventListener('keydown', onKeyDown)
   window.removeEventListener('resize', onResize)
   stopTimePoll()
 })
 
-const getActivePlayer = () => {
-  return getPlayerAtIndex(activeIndex.value)
+const slideRefs = new Map<number, InstanceType<typeof FeedSlideContent>>()
+
+const setSlide = (id: number, component: unknown) => {
+  if (component) slideRefs.set(id, component as InstanceType<typeof FeedSlideContent>)
+  else slideRefs.delete(id)
 }
 
-const getPlayerAtIndex = (idx: number) => {
-  const slides = swiperRef.value?.$el?.querySelectorAll('.feed-slide')
-  const slide = slides?.[idx]
-  return (slide?.querySelector('.video-player') as any)?.__vueParentComponent?.exposed
-}
-
-const pauseAllExcept = (exceptIdx: number) => {
-  const slides = swiperRef.value?.$el?.querySelectorAll('.feed-slide')
-  if (!slides) return
-  slides.forEach((slide: Element, i: number) => {
-    if (i === exceptIdx) return
-    const player = (slide.querySelector('.video-player') as any)?.__vueParentComponent?.exposed
-    player?.pause()
-  })
-}
+const getPlayerAtIndex = (idx: number) => slideRefs.get(items.value[idx]?.video_id ?? 0)?.getPlayer()
+const getActivePlayer = () => getPlayerAtIndex(activeIndex.value)
 
 const pauseAllPlayers = () => {
-  const slides = swiperRef.value?.$el?.querySelectorAll('.feed-slide')
-  if (!slides) return
-  slides.forEach((slide: Element) => {
-    const player = (slide.querySelector('.video-player') as any)?.__vueParentComponent?.exposed
-    player?.pause()
-  })
+  for (const slide of slideRefs.values()) slide.getPlayer()?.pause()
 }
 
 // Keyboard shortcuts
@@ -305,12 +279,14 @@ const onKeyDown = (e: KeyboardEvent) => {
     case 'ArrowUp':
     case 'w':
     case 'W':
-      activeIndex.value = Math.max(0, activeIndex.value - 1)
+      e.preventDefault()
+      swiperRef.value?.step(-1)
       break
     case 'ArrowDown':
     case 's':
     case 'S':
-      activeIndex.value = Math.min(items.value.length - 1, activeIndex.value + 1)
+      e.preventDefault()
+      swiperRef.value?.step(1)
       break
     case ' ':
       e.preventDefault()
@@ -355,15 +331,18 @@ const onKeyDown = (e: KeyboardEvent) => {
         :activeIndex="activeIndex"
         :disabled="learnPanelOpen"
         @update:activeIndex="activeIndex = $event"
-        @reachEnd="feedStore.loadMore(activeTab)"
+        @reachEnd="loadMore"
       >
-        <template #default="{ item, active }">
+        <template #default="{ item, active, ahead }">
           <FeedSlideContent
+            :ref="(component) => setSlide(item.video_id, component)"
             :item="item"
             :active="active"
+            :warmNext="ahead && playingVideoId !== null && playingVideoId === items[activeIndex]?.video_id"
+            @playing="active && (playingVideoId = item.video_id)"
             :muted="isMuted"
-            :noteTimestamps="noteTimestamps"
-            :noteCount="noteCount"
+            :noteTimestamps="active ? noteTimestamps : undefined"
+            :noteCount="active ? noteCount : 0"
             :commentOpen="commentDrawerOpen && commentVideoId === item?.video_id"
             :commentVideoId="commentVideoId"
             :noteOpen="notePanelOpen && noteVideoId === item?.video_id"
@@ -389,6 +368,15 @@ const onKeyDown = (e: KeyboardEvent) => {
         </template>
       </FeedSwiper>
 
+      <div v-if="!items.length || page.error" class="feed-status" :class="{ 'feed-status--overlay': items.length }" aria-live="polite">
+        <q-spinner v-if="page.loading" color="accent" size="32px" />
+        <template v-else-if="page.error">
+          <span>暂时无法加载视频</span>
+          <q-btn flat dense no-caps label="重试" @click="loadData(!page.loaded)" />
+        </template>
+        <span v-else-if="page.loaded">{{ activeTab === 'following' ? '关注的人还没有发布视频' : '暂无视频' }}</span>
+      </div>
+
       <BottomNav v-if="isMobile" />
     </div>
 
@@ -404,6 +392,26 @@ const onKeyDown = (e: KeyboardEvent) => {
 </template>
 
 <style scoped lang="scss">
+.feed-status {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+
+  button { pointer-events: auto; }
+
+  &--overlay {
+    top: auto;
+    bottom: calc(var(--bottom-nav-height, 64px) + var(--space-2));
+    z-index: 2;
+    background: var(--bg-card);
+    padding: var(--space-2);
+  }
+}
+
 .feed-page {
   height: 100svh;
   display: flex;

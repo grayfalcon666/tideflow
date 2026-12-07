@@ -6,6 +6,7 @@ import (
 	"strconv"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 
 	"tideflow/internal/middleware"
 	"tideflow/internal/service"
@@ -234,7 +235,11 @@ func (h *UserHandler) GetMe(c *gin.Context) {
 	userID := middleware.GetUserID(c)
 	user, err := h.repo.GetUserByID(c.Request.Context(), userID)
 	if err != nil {
-		response.NotFound(c, "user not found")
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			response.NotFound(c, "user not found")
+		} else {
+			response.InternalServerError(c, err)
+		}
 		return
 	}
 	response.Success(c, user)
@@ -257,7 +262,11 @@ func (h *UserHandler) GetUser(c *gin.Context) {
 	}
 	user, err := h.repo.GetUserByID(c.Request.Context(), uint(id))
 	if err != nil {
-		response.NotFound(c, "user not found")
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			response.NotFound(c, "user not found")
+		} else {
+			response.InternalServerError(c, err)
+		}
 		return
 	}
 
@@ -285,7 +294,11 @@ func (h *UserHandler) GetUserByUsername(c *gin.Context) {
 	username := c.Param("username")
 	user, err := h.repo.GetUserByUsername(c.Request.Context(), username)
 	if err != nil {
-		response.NotFound(c, "user not found")
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			response.NotFound(c, "user not found")
+		} else {
+			response.InternalServerError(c, err)
+		}
 		return
 	}
 	response.Success(c, user)

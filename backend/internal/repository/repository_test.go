@@ -300,6 +300,37 @@ func TestGetLatestVideosNoCursor(t *testing.T) {
 	}
 }
 
+func TestLatestVideoPageUsesIDToBreakTimestampTies(t *testing.T) {
+	gormDB, mock := newMockDB(t)
+	before := time.UnixMilli(1730000000000)
+	mock.ExpectQuery("SELECT .* FROM `videos` WHERE .*create_time < .*create_time = .*id < .* ORDER BY create_time DESC, id DESC LIMIT").
+		WithArgs(before, before, uint(42), 11).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "create_time"}).AddRow(41, before))
+
+	page, err := New(gormDB).LatestVideoPage(context.Background(), before, 42, 11)
+	if err != nil || len(page) != 1 || page[0].ID != 41 {
+		t.Fatalf("page = %v, error = %v", page, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGetFollowingWithCursorFiltersInactiveRelationships(t *testing.T) {
+	gormDB, mock := newMockDB(t)
+	mock.ExpectQuery("SELECT .* FROM `accounts` WHERE id IN .*SELECT .*vlogger_id.* FROM `socials` WHERE .*follower_id = .* AND status = 1.*id < .* ORDER BY id DESC LIMIT").
+		WithArgs(uint(5), int64(42), 21).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(41))
+
+	accounts, err := New(gormDB).GetFollowingWithCursor(context.Background(), 5, 42, 21)
+	if err != nil || len(accounts) != 1 || accounts[0].ID != 41 {
+		t.Fatalf("accounts = %v, error = %v", accounts, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestGetVideoByID(t *testing.T) {
 	gormDB, mock := newMockDB(t)
 	repo := New(gormDB)

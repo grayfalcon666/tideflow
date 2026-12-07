@@ -58,7 +58,7 @@ onMounted(() => {
         'sidebar-collapsed': !isMobile && !hideLayout && layoutStore.sidebarCollapsed,
       }"
     >
-      <router-view :key="$route.fullPath" class="router-view" />
+      <router-view :key="$route.path === '/search' ? $route.path : $route.fullPath" class="router-view" />
     </main>
 
     <!-- BottomNav: FeedPage renders its own, HotPage/UserPage use this one -->

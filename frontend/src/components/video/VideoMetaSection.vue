@@ -18,6 +18,7 @@ const authStore = useAuthStore()
 const interactionStore = useInteractionStore()
 const liked = computed(() => interactionStore.isLiked(props.video.video_id))
 const likesCount = ref(props.video.likes_count)
+const likePending = ref(false)
 const following = computed(() => interactionStore.isFollowing(props.video.author.id))
 
 const isMe = () => authStore.accountId === props.video.author.id
@@ -27,27 +28,20 @@ const toggleLike = async () => {
     router.push('/account')
     return
   }
+  if (likePending.value) return
+  const id = props.video.video_id
   const was = liked.value
-  interactionStore.toggleLike(props.video.video_id)
-  likesCount.value += was ? -1 : 1
+  const previousCount = likesCount.value
+  likePending.value = true
+  interactionStore.toggleLike(id)
+  likesCount.value = Math.max(0, previousCount + (was ? -1 : 1))
   try {
-    if (was) {
-      const r = await videoService.unlikeVideo(props.video.video_id)
-      likesCount.value = r.data.data!.likes_count
-    } else {
-      const r = await videoService.likeVideo(props.video.video_id)
-      likesCount.value = r.data.data!.likes_count
-    }
+    await (was ? videoService.unlikeVideo(id) : videoService.likeVideo(id))
   } catch {
-    // 回滚乐观更新
-    interactionStore.toggleLike(props.video.video_id)
-    likesCount.value += was ? 1 : -1
-    // Pinia 可能过期，从服务端拉取最新点赞列表重新同步
-    try {
-      const resp = await videoService.getMyLiked(undefined, 200)
-      const items = resp.data.data?.items ?? []
-      interactionStore.replaceLikes(items.map((v: any) => v.id))
-    } catch {}
+    if (authStore.isLoggedIn) interactionStore.toggleLike(id)
+    likesCount.value = previousCount
+  } finally {
+    likePending.value = false
   }
 }
 

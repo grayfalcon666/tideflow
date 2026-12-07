@@ -27,12 +27,14 @@ export interface SearchUserResp {
   next_cursor: string | null
 }
 
-export const searchVideos = (q: string, sortBy = 'popularity', order = 'desc', page = 1, size = 20) =>
+export const searchVideos = (q: string, sortBy = 'popularity', order = 'desc', page = 1, size = 20, signal?: AbortSignal) =>
   api.get<ApiResponse<SearchVideoResp>>('/search/videos', {
     params: { q, sort_by: sortBy, order, page, size },
+    signal,
   })
 
-export const searchUsers = (q: string, page = 1, size = 20) =>
+export const searchUsers = (q: string, page = 1, size = 20, signal?: AbortSignal) =>
   api.get<ApiResponse<SearchUserResp>>('/search/users', {
     params: { q, page, size },
+    signal,
   })

@@ -1,4 +1,5 @@
-import axios, { AxiosInstance, AxiosError } from 'axios'
+import axios from 'axios'
+import type { AxiosError, AxiosInstance, InternalAxiosRequestConfig } from 'axios'
 import { Notify } from 'quasar'
 import type { Router } from 'vue-router'
 
@@ -9,21 +10,36 @@ const api: AxiosInstance = axios.create({
   timeout: 30000,
 })
 
-// Injected dependencies (set via initApi)
-let _router: Router | null = null
-let _getAuthStore: (() => any) | null = null
+export type RefreshResult = 'refreshed' | 'expired' | 'unavailable'
+type AuthSession = {
+  accessToken: string
+  sessionVersion: number
+  refreshAccessToken: () => Promise<RefreshResult>
+  logout: (router?: Router) => void
+}
+type AuthRequest = InternalAxiosRequestConfig & {
+  authRetried?: boolean
+  authSessionVersion?: number
+}
+const authEntryPaths = new Set(['/auth/login', '/auth/register', '/auth/refresh', '/auth/oauth2/token'])
 
-export function initApi(router: Router, getAuthStore: () => any) {
+let _router: Router | null = null
+let _getAuthStore: (() => AuthSession) | null = null
+
+export function initApi(router: Router, getAuthStore: () => AuthSession) {
   _router = router
   _getAuthStore = getAuthStore
 }
 
-// Request interceptor: attach JWT
-api.interceptors.request.use((config) => {
+api.interceptors.request.use((config: AuthRequest) => {
+  if (authEntryPaths.has(config.url ?? '')) return config
   const store = _getAuthStore?.()
-  const token = store?.accessToken
-  if (token) {
-    config.headers.Authorization = `Bearer ${token}`
+  if (config.authSessionVersion !== undefined && config.authSessionVersion !== store?.sessionVersion) {
+    throw new axios.CanceledError('Session changed')
+  }
+  if (store?.accessToken) {
+    config.authSessionVersion ??= store.sessionVersion
+    config.headers.Authorization = `Bearer ${store.accessToken}`
   }
   return config
 })
@@ -41,17 +57,28 @@ api.interceptors.response.use(
     const status = error.response?.status
     const data = error.response?.data as any
 
+    const config: AuthRequest | undefined = error.config
+
+    if (axios.isCancel(error)) return Promise.reject(error)
     if (status === 401) {
+      if (!config || authEntryPaths.has(config.url ?? '')) return Promise.reject(error)
       const store = _getAuthStore?.()
-      if (store) {
-        const ok = await store.refreshAccessToken()
-        if (ok && error.config) {
-          error.config.headers.Authorization = `Bearer ${store.accessToken}`
-          return api(error.config)
-        }
-        // Refresh failed -> logout and soft redirect
-        store.logout(_router ?? undefined)
+      if (!store?.accessToken || config.authSessionVersion !== store.sessionVersion) {
+        return Promise.reject(error)
       }
+
+      const sentWithCurrentToken = config.headers.Authorization === `Bearer ${store.accessToken}`
+      if (config.authRetried) {
+        if (sentWithCurrentToken) store.logout(_router ?? undefined)
+        return Promise.reject(error)
+      }
+
+      config.authRetried = true
+      // Another request may already have refreshed the token while this 401 was in flight.
+      const result = sentWithCurrentToken ? await store.refreshAccessToken() : 'refreshed'
+      if (config.authSessionVersion !== store.sessionVersion) return Promise.reject(error)
+      if (result === 'refreshed' && !config.signal?.aborted) return api(config)
+      if (result === 'expired') store.logout(_router ?? undefined)
     } else if (status === 429) {
       Notify.create({ message: '操作太频繁，请稍后再试', type: 'warning', icon: 'warning' })
     } else if (status && status >= 500) {

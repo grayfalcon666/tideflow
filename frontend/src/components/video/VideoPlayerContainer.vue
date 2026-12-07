@@ -1,12 +1,5 @@
-<script setup lang="ts">
-defineProps<{
-  videoId?: number
-  fixedRatio?: boolean
-}>()
-</script>
-
 <template>
-  <div class="player-container" :class="{ 'fixed-ratio': fixedRatio }">
+  <div class="player-container">
     <slot />
   </div>
 </template>
@@ -18,9 +11,5 @@ defineProps<{
   display: flex;
   justify-content: center;
   align-items: center;
-
-  &.fixed-ratio {
-    aspect-ratio: 16 / 9;
-  }
 }
 </style>

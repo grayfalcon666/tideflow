@@ -34,8 +34,9 @@ export const useInteractionStore = defineStore('interaction', () => {
     likedVideoIds.value.add(videoId)
   }
 
-  const syncFollow = (userId: number) => {
-    followingUserIds.value.add(userId)
+  const syncFollow = (userId: number, following = true) => {
+    if (following) followingUserIds.value.add(userId)
+    else followingUserIds.value.delete(userId)
   }
 
   const syncAll = (videoIds: number[], userIds: number[]) => {

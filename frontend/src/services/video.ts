@@ -11,10 +11,10 @@ export const getVideosByTag = (tag: string, cursor?: string, limit = 10) =>
   )
 
 export const likeVideo = (id: number) =>
-  api.post<ApiResponse<{ likes_count: number }>>(`/videos/${id}/like`)
+  api.post<ApiResponse<void>>(`/videos/${id}/like`)
 
 export const unlikeVideo = (id: number) =>
-  api.delete<ApiResponse<{ likes_count: number }>>(`/videos/${id}/like`)
+  api.delete<ApiResponse<void>>(`/videos/${id}/like`)
 
 export const getMyLiked = (cursor?: string, limit = 10) =>
   api.get<ApiResponse<{ items: VideoItem[] & { id: number }[]; next_cursor: string | null; has_more: boolean }>>(
@@ -102,4 +102,4 @@ export const completeChunkedUpload = (uploadId: string) =>
   }>>('/videos/upload/complete', { upload_id: uploadId })
 
 export const recordView = (videoId: number) =>
-  api.post<ApiResponse<void>>('/metrics/view', { video_id: videoId })
+  api.post<ApiResponse<{ view_count: number }>>('/metrics/view', { video_id: videoId })
