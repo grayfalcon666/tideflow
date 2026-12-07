@@ -25,7 +25,7 @@ func NewNotificationHandler(notif *service.NotificationService) *NotificationHan
 // @Produce json
 // @Param cursor query string false "游标"
 // @Param limit query int false "每页数量" default(20)
-// @Success 200 {object} response.PageResponse
+// @Success 200 {object} NotificationPageResponse
 // @Failure 401 {object} response.Response
 // @Router /api/v1/notifications [get]
 func (h *NotificationHandler) GetNotifications(c *gin.Context) {
@@ -43,10 +43,18 @@ func (h *NotificationHandler) GetNotifications(c *gin.Context) {
 		return
 	}
 
-	response.Success(c, response.PageResponse{
-		Items:      notifs,
-		NextCursor: nextCursor,
-		HasMore:    hasMore,
+	unreadCount, err := h.notif.CountUnread(c.Request.Context(), userID)
+	if err != nil {
+		response.InternalServerError(c, err)
+		return
+	}
+	response.Success(c, NotificationPageResponse{
+		PageResponse: response.PageResponse{
+			Items:      notifs,
+			NextCursor: nextCursor,
+			HasMore:    hasMore,
+		},
+		UnreadCount: unreadCount,
 	})
 }
 
@@ -90,6 +98,11 @@ func (h *NotificationHandler) UnreadCount(c *gin.Context) {
 		return
 	}
 	response.Success(c, gin.H{"count": count})
+}
+
+type NotificationPageResponse struct {
+	response.PageResponse
+	UnreadCount int64 `json:"unread_count"`
 }
 
 // Request types

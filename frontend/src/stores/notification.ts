@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
-import type { Notification, SSENotification } from '../types'
+import { ref } from 'vue'
+import type { Notification } from '../types'
 import * as notificationService from '../services/notification'
 import { useAuthStore } from './auth'
 
@@ -11,99 +11,103 @@ export const useNotificationStore = defineStore('notification', () => {
   let eventSource: EventSource | null = null
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
   let reconnectDelay = 1000
-  let reconnectAttempts = 0
+  let refreshPromise: Promise<void> | null = null
+  let refreshPending = false
+  let generation = 0
+
+  const fetchNotifications = () => {
+    if (!useAuthStore().isLoggedIn) return Promise.resolve()
+    refreshPending = true
+    if (refreshPromise) return refreshPromise
+
+    // Refresh again if another signal came in while these requests were running.
+    refreshPromise = (async () => {
+      while (refreshPending) {
+        refreshPending = false
+        const session = generation
+        try {
+          const resp = await notificationService.getNotifications()
+          if (session !== generation) continue
+          notifications.value = resp.data.data?.items ?? []
+          unreadCount.value = resp.data.data?.unread_count ?? 0
+        } catch {
+          // Keep the current list. Another event or reconnect can refresh it.
+        }
+      }
+    })().finally(() => {
+      refreshPromise = null
+      if (refreshPending) void fetchNotifications()
+    })
+    return refreshPromise
+  }
 
   const connectSSE = () => {
-    if (eventSource) return
     const authStore = useAuthStore()
-    const token = authStore.accessToken
-    if (!token) return
+    if (eventSource || reconnectTimer || !authStore.isLoggedIn ||
+        !authStore.accessToken || document.visibilityState === 'hidden') return
 
-    eventSource = new EventSource(`/api/v1/notifications/stream?token=${encodeURIComponent(token)}`)
+    const source = new EventSource(
+      `/api/v1/notifications/stream?token=${encodeURIComponent(authStore.accessToken)}`,
+    )
+    eventSource = source
 
-    eventSource.onopen = () => {
+    source.onopen = () => {
+      if (source !== eventSource) return
       connected.value = true
       reconnectDelay = 1000
-      reconnectAttempts = 0
+      void fetchNotifications()
     }
 
-    eventSource.onmessage = (event) => {
-      try {
-        const data: SSENotification = JSON.parse(event.data)
-        // Insert at head
-        const notif: Notification = {
-          id: Date.now(),
-          type: data.type,
-          sender: {
-            id: data.sender_id,
-            username: '',
-            avatar_url: '',
-          },
-          target_id: data.target_id,
-          content: data.content,
-          created_at: String(data.occurred_at),
-          is_read: false,
-        }
-        notifications.value.unshift(notif)
-        unreadCount.value++
-      } catch {}
+    source.onmessage = () => {
+      if (source === eventSource) void fetchNotifications()
     }
 
-    eventSource.onerror = () => {
+    source.onerror = () => {
+      if (source !== eventSource) return
       connected.value = false
-      eventSource?.close()
+      source.close()
       eventSource = null
-      if (reconnectAttempts < 5) {
-        reconnectTimer = setTimeout(() => {
-          reconnectDelay = Math.min(reconnectDelay * 2, 30000)
-          reconnectAttempts++
-          connectSSE()
-        }, reconnectDelay)
-      }
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null
+        reconnectDelay = Math.min(reconnectDelay * 2, 30000)
+        connectSSE()
+      }, reconnectDelay)
+      // The HTTP client also refreshes expired access tokens when needed.
+      void fetchNotifications()
     }
   }
 
   const disconnectSSE = () => {
     if (reconnectTimer) clearTimeout(reconnectTimer)
-    eventSource?.close()
+    reconnectTimer = null
+    reconnectDelay = 1000
+    const source = eventSource
     eventSource = null
+    source?.close()
     connected.value = false
-  }
-
-  const fetchNotifications = async () => {
-    const resp = await notificationService.getNotifications()
-    const d = resp.data.data
-    if (!d) return
-    notifications.value = d.items ?? []
-    unreadCount.value = notifications.value.filter((n) => !n.is_read).length
   }
 
   const markRead = async (ids: number[]) => {
     await notificationService.markRead(ids)
-    notifications.value.forEach((n) => {
-      if (ids.includes(n.id)) n.is_read = true
-    })
-    unreadCount.value = Math.max(0, unreadCount.value - ids.length)
+    await fetchNotifications()
   }
 
   const markAllRead = async () => {
     await notificationService.markAllRead()
-    notifications.value.forEach((n) => (n.is_read = true))
-    unreadCount.value = 0
+    await fetchNotifications()
   }
 
   const reset = () => {
+    generation++
+    refreshPending = false
     notifications.value = []
     unreadCount.value = 0
     disconnectSSE()
   }
 
-  // Visibility change: reconnect on visible
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
-        reconnectAttempts = 0
-        reconnectDelay = 1000
         connectSSE()
       } else {
         disconnectSSE()

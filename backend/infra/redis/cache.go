@@ -3,8 +3,10 @@ package redis
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"log/slog"
+	"math/rand/v2"
+	"slices"
 	"sort"
 	"time"
 
@@ -22,27 +24,30 @@ const (
 	// L2 Redis 缓存 TTL，视频实体 1h
 	L2TTL = time.Hour
 	// 软标记 TTL，防止击穿标记的过期时间
-	sfLabelTTL = 30 * time.Second
-	// 轮询重试间隔（每次等待时长）
-	sfPollInterval = 100 * time.Millisecond
-	// 轮询最多等待时间
-	sfPollTimeout = 2 * time.Second
+	sfLabelTTL         = 30 * time.Second
+	videoDBConcurrency = 16
+	videoDBWait        = 200 * time.Millisecond
+	videoLoadTimeout   = 3 * time.Second
 	// 关注流冷拉取缓存 TTL，设计文档要求 24h
 	followCacheTTL = 24 * time.Hour
 )
 
+var ErrVideoCacheBusy = errors.New("video cache database fallback is busy")
+
 type Cache struct {
-	local *cache.Cache
-	rdb   *redis.Client
-	sf    *singleflight.Group
-	repo  *repository.Repository
+	local        *cache.Cache
+	rdb          *redis.Client
+	sf           *singleflight.Group
+	repo         *repository.Repository
+	videoDBSlots chan struct{}
 }
 
 func NewCache(rdb *redis.Client) *Cache {
 	return &Cache{
-		local: cache.New(L1TTL, 2*L1TTL),
-		rdb:   rdb,
-		sf:    &singleflight.Group{},
+		local:        cache.New(L1TTL, 2*L1TTL),
+		rdb:          rdb,
+		sf:           &singleflight.Group{},
+		videoDBSlots: make(chan struct{}, videoDBConcurrency),
 	}
 }
 
@@ -61,157 +66,149 @@ func (c *Cache) GetRedis() *redis.Client {
 // ---------------------------------------------------------------
 
 func (c *Cache) GetVideoEntity(ctx context.Context, id uint) (*models.Video, error) {
-	key := VideoEntity(id)
-
-	// L1
-	if v, ok := c.local.Get(key); ok {
-		if video, ok := v.(*models.Video); ok {
-			slog.Info("cache: L1命中", "key", key, "id", id)
-			return video, nil
-		}
+	videos, err := c.GetVideoByIDs(ctx, []uint{id})
+	if err != nil {
+		return nil, err
 	}
-
-	// L2
-	v, err := c.rdb.Get(ctx, key).Result()
-	if err == nil {
-		var video models.Video
-		if json.Unmarshal([]byte(v), &video) == nil {
-			c.local.Set(key, &video, L1TTL)
-			slog.Info("cache: L2命中", "key", key, "id", id)
-			return &video, nil
-		}
-	}
-
-	// L2 miss，降级到 DB（健壮性补充）
-	if c.repo != nil {
-		dbVideo, dbErr := c.repo.GetVideoByID(ctx, id)
-		if dbErr == nil && dbVideo != nil {
-			// 回写缓存
-			data, _ := json.Marshal(dbVideo)
-			c.rdb.Set(ctx, key, data, L2TTL)
-			c.local.Set(key, dbVideo, L1TTL)
-			slog.Info("cache: 未命中，回源MySQL", "key", key, "id", id)
-			return dbVideo, nil
-		}
-		return nil, dbErr
-	}
-
-	return nil, err
+	return videos[0], nil
 }
 
 func (c *Cache) GetVideoByIDs(ctx context.Context, ids []uint) ([]*models.Video, error) {
-	if len(ids) == 0 {
-		return []*models.Video{}, nil
+	videos, err := c.getVideos(ctx, ids, "batch", c.getVideosFromDB)
+	if err != nil {
+		return nil, err
 	}
-
 	results := make([]*models.Video, len(ids))
-	var missedIdx []int
-
-	// L1 批量查询，统一使用 VideoEntity(id) 作为键
-	l1HitCount := 0
 	for i, id := range ids {
-		if v, ok := c.local.Get(VideoEntity(id)); ok {
-			if video, ok := v.(*models.Video); ok {
-				results[i] = video
-				l1HitCount++
-				continue
-			}
+		if video := videos[id]; video != nil {
+			// Feed callers enrich their own copy with account data.
+			copy := *video
+			results[i] = &copy
 		}
-		missedIdx = append(missedIdx, i)
 	}
-	slog.Info("cache: 批量L1查询", "total", len(ids), "l1_hits", l1HitCount)
+	return results, nil
+}
 
-	if len(missedIdx) == 0 {
-		return results, nil
+func (c *Cache) getVideosFromDB(ctx context.Context, ids []uint) ([]*models.Video, error) {
+	if c.repo == nil {
+		return nil, errors.New("video cache repository not set")
 	}
+	return c.repo.GetVideosByIDs(ctx, ids)
+}
 
-	missedIDs := make([]uint, len(missedIdx))
-	for i, idx := range missedIdx {
-		missedIDs[i] = ids[idx]
+func (c *Cache) getVideos(ctx context.Context, ids []uint, mode string, load func(context.Context, []uint) ([]*models.Video, error)) (map[uint]*models.Video, error) {
+	videos := make(map[uint]*models.Video, len(ids))
+	var misses []uint
+	for _, id := range ids {
+		if value, ok := c.local.Get(VideoEntity(id)); ok {
+			videos[id] = value.(*models.Video)
+		} else {
+			misses = append(misses, id)
+		}
 	}
-
-	// 软标记检查：如果已有其他实例正在重建，轮询等待
-	sfLabelKey := SFLabel(fmt.Sprintf("entity:%v", missedIDs))
-	if c.isRebuilding(ctx, sfLabelKey) {
-		c.waitForRebuild(ctx, sfLabelKey)
-		// 轮询结束后重新尝 L2 缓存
-		vals2, err2 := c.rdb.MGet(ctx, makeRedisKeys(missedIDs, VideoEntity)...).Result()
-		if err2 == nil {
-			for i, v := range vals2 {
-				if v == nil {
-					continue
-				}
-				var video models.Video
-				if json.Unmarshal([]byte(v.(string)), &video) == nil {
-					c.local.Set(VideoEntity(missedIDs[i]), &video, L1TTL)
-					results[missedIdx[i]] = &video
-				}
-			}
-		}
-		// 对仍未命中的 ID 继续查 DB
-		stillMissedIdx := make([]int, 0)
-		stillMissedIDs := make([]uint, 0)
-		for i, idx := range missedIdx {
-			if results[idx] == nil {
-				stillMissedIdx = append(stillMissedIdx, idx)
-				stillMissedIDs = append(stillMissedIDs, missedIDs[i])
-			}
-		}
-		if len(stillMissedIDs) > 0 {
-			return c.loadFromDB(ctx, stillMissedIDs, results, stillMissedIdx)
-		}
-		return results, nil
+	if len(misses) == 0 {
+		return videos, nil
 	}
-
-	// singleflight：进程内去重
-	sfKey := fmt.Sprintf("videos:%v", missedIDs)
-	ret, _, _ := c.sf.Do(sfKey, func() (interface{}, error) {
-		// 原子性设置软标记
-		c.rdb.SetNX(ctx, sfLabelKey, "1", sfLabelTTL)
-		// L2 MGet
-		vals, err := c.rdb.MGet(ctx, makeRedisKeys(missedIDs, VideoEntity)...).Result()
-		if err != nil {
-			return nil, err
-		}
-		l2HitCount := 0
-		// 回写 L1（统一 key）
-		for i, v := range vals {
-			if v == nil {
-				continue
-			}
-			var video models.Video
-			if json.Unmarshal([]byte(v.(string)), &video) == nil {
-				c.local.Set(VideoEntity(missedIDs[i]), &video, L1TTL)
-				// 标记 results 为命中
-				results[missedIdx[i]] = &video
-				l2HitCount++
-			}
-		}
-		slog.Info("cache: 批量L2查询", "total", len(missedIDs), "l2_hits", l2HitCount)
-		return vals, nil
+	slices.Sort(misses)
+	misses = slices.Compact(misses)
+	key := fmt.Sprintf("%s:%v", mode, misses)
+	result := c.sf.DoChan(key, func() (any, error) {
+		// One caller cancelling must not cancel work shared by other callers.
+		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), videoLoadTimeout)
+		defer cancel()
+		return c.loadVideos(loadCtx, misses, load)
 	})
-
-	// 清理软标记
-	defer c.rdb.Del(context.Background(), sfLabelKey)
-
-	if _, ok := ret.([]interface{}); ok {
-		// 对 L2 未命中的 ID 继续查 DB
-		stillMissedIdx := make([]int, 0)
-		stillMissedIDs := make([]uint, 0)
-		for i, idx := range missedIdx {
-			if results[idx] == nil {
-				stillMissedIdx = append(stillMissedIdx, idx)
-				stillMissedIDs = append(stillMissedIDs, missedIDs[i])
-			}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case shared := <-result:
+		if shared.Err != nil {
+			return nil, shared.Err
 		}
-		if len(stillMissedIDs) > 0 {
-			return c.loadFromDB(ctx, stillMissedIDs, results, stillMissedIdx)
+		for id, video := range shared.Val.(map[uint]*models.Video) {
+			videos[id] = video
 		}
-		return results, nil
+		return videos, nil
+	}
+}
+
+func (c *Cache) loadVideos(ctx context.Context, ids []uint, load func(context.Context, []uint) ([]*models.Video, error)) (map[uint]*models.Video, error) {
+	videos := make(map[uint]*models.Video, len(ids))
+	uncached := make([]uint, 0, len(ids))
+	for _, id := range ids {
+		if value, ok := c.local.Get(VideoEntity(id)); ok {
+			videos[id] = value.(*models.Video)
+		} else {
+			uncached = append(uncached, id)
+		}
+	}
+	if len(uncached) == 0 {
+		return videos, nil
 	}
 
-	// singleflight 错误，降级 DB
-	return c.loadFromDB(ctx, missedIDs, results, missedIdx)
+	// Leave time for a bounded MySQL fallback when Redis is slow or offline.
+	redisCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	if c.rdb != nil {
+		values, err := c.rdb.MGet(redisCtx, makeRedisKeys(uncached, VideoEntity)...).Result()
+		if err == nil {
+			for i, value := range values {
+				if raw, ok := value.(string); ok {
+					var video models.Video
+					if json.Unmarshal([]byte(raw), &video) == nil && video.ID == uncached[i] {
+						videos[video.ID] = &video
+						c.local.Set(VideoEntity(video.ID), &video, L1TTL)
+					}
+				}
+			}
+		}
+	}
+	misses := uncached[:0]
+	for _, id := range uncached {
+		if videos[id] == nil {
+			misses = append(misses, id)
+		}
+	}
+	misses = c.filterVideoIDs(redisCtx, misses)
+	cancel()
+	if len(misses) == 0 {
+		return videos, nil
+	}
+
+	wait, stopWaiting := context.WithTimeout(ctx, videoDBWait)
+	defer stopWaiting()
+	select {
+	case c.videoDBSlots <- struct{}{}:
+	case <-wait.Done():
+		return nil, ErrVideoCacheBusy
+	}
+	rows, err := load(ctx, misses)
+	<-c.videoDBSlots
+	if err != nil {
+		return nil, err
+	}
+	refillCtx, cancelRefill := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancelRefill()
+	var pipe redis.Pipeliner
+	if c.rdb != nil {
+		pipe = c.rdb.Pipeline()
+	}
+	for _, video := range rows {
+		videos[video.ID] = video
+		if video.DeletedAt.Valid {
+			continue
+		}
+		key := VideoEntity(video.ID)
+		c.local.Set(key, video, L1TTL)
+		if pipe != nil {
+			if data, err := json.Marshal(video); err == nil {
+				pipe.Set(refillCtx, key, data, videoRedisTTL())
+			}
+		}
+	}
+	if pipe != nil && pipe.Len() > 0 {
+		_, _ = pipe.Exec(refillCtx)
+	}
+	return videos, nil
 }
 
 func (c *Cache) SetVideoEntity(ctx context.Context, video *models.Video) error {
@@ -224,7 +221,15 @@ func (c *Cache) SetVideoEntity(ctx context.Context, video *models.Video) error {
 		return err
 	}
 	c.local.Set(key, video, L1TTL)
-	return c.rdb.Set(ctx, key, data, L2TTL).Err()
+	if c.rdb == nil {
+		return nil
+	}
+	return c.rdb.Set(ctx, key, data, videoRedisTTL()).Err()
+}
+
+func videoRedisTTL() time.Duration {
+	// Redis expiration uses millisecond precision.
+	return L2TTL - 5*time.Minute + time.Duration(rand.Int64N(600_001))*time.Millisecond
 }
 
 func (c *Cache) InvalidateVideo(id uint) {
@@ -233,16 +238,19 @@ func (c *Cache) InvalidateVideo(id uint) {
 	c.rdb.Del(context.Background(), key) // 同时删除 L2
 }
 
-// GetVideoDetail 复用 GetVideoEntity 的单条查询，内部通过 singleflight 防止击穿。
+// GetVideoDetail uses the caller's query so the API can still identify soft-deleted videos.
 func (c *Cache) GetVideoDetail(ctx context.Context, id uint, dbQuery func(context.Context, uint) (*models.Video, error)) (*models.Video, error) {
-	videos, err := c.GetVideoByIDs(ctx, []uint{id})
+	videos, err := c.getVideos(ctx, []uint{id}, "detail", func(ctx context.Context, ids []uint) ([]*models.Video, error) {
+		video, err := dbQuery(ctx, ids[0])
+		if err != nil || video == nil {
+			return nil, err
+		}
+		return []*models.Video{video}, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	if len(videos) == 0 || videos[0] == nil {
-		return dbQuery(ctx, id)
-	}
-	return videos[0], nil
+	return videos[id], nil
 }
 
 // SetVideoDetail 兼容旧调用，统一写入 VideoEntity。
@@ -462,65 +470,6 @@ func (c *Cache) RebuildFollowCache(ctx context.Context, uid uint, before time.Ti
 // ---------------------------------------------------------------
 // 内部辅助函数
 // ---------------------------------------------------------------
-
-// isRebuilding 检查 Redis 中是否存在指定的重建标记
-func (c *Cache) isRebuilding(ctx context.Context, labelKey string) bool {
-	exists, _ := c.rdb.Exists(ctx, labelKey).Result()
-	return exists > 0
-}
-
-// waitForRebuild 轮询等待重建软标记消失，最长等待 sfPollTimeout。
-// 设计文档要求：软标记 SETNX 短 TTL，完成即删除；其他请求轮询等待。
-func (c *Cache) waitForRebuild(ctx context.Context, labelKey string) bool {
-	deadline := time.Now().Add(sfPollTimeout)
-	for time.Now().Before(deadline) {
-		exists, err := c.rdb.Exists(ctx, labelKey).Result()
-		if err != nil || exists == 0 {
-			return true // 重建完成或出错
-		}
-		select {
-		case <-ctx.Done():
-			return false
-		case <-time.After(sfPollInterval):
-		}
-	}
-	return false // 超时
-}
-
-// loadFromDB 从 MySQL 加载实体，并回写 L2 和 L1（统一 key）
-func (c *Cache) loadFromDB(ctx context.Context, ids []uint, results []*models.Video, indices []int) ([]*models.Video, error) {
-	if c.repo == nil {
-		return results, fmt.Errorf("repository not set")
-	}
-
-	slog.Info("cache: 批量回源MySQL", "ids", ids)
-	dbVideos, err := c.repo.GetVideosByIDs(ctx, ids)
-	if err != nil {
-		return results, err
-	}
-
-	videoMap := make(map[uint]*models.Video)
-	for _, v := range dbVideos {
-		videoMap[v.ID] = v
-	}
-
-	for i, idx := range indices {
-		id := ids[i]
-		if video, ok := videoMap[id]; ok {
-			results[idx] = video
-			// 回写 L2
-			data, _ := json.Marshal(video)
-			c.rdb.Set(ctx, VideoEntity(id), data, L2TTL)
-			// 回写 L1（统一 key）
-			c.local.Set(VideoEntity(id), video, L1TTL)
-		}
-	}
-
-	// 清理可能残留的软标记
-	sfLabelKey := SFLabel(fmt.Sprintf("entity:%v", ids))
-	c.rdb.Del(ctx, sfLabelKey)
-	return results, nil
-}
 
 func makeRedisKeys(ids []uint, fn func(uint) string) []string {
 	keys := make([]string, len(ids))

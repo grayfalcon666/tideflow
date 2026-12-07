@@ -54,30 +54,55 @@ func (s *NotificationService) GetNotifications(ctx context.Context, userID uint,
 	}
 
 	senderIDs := make([]uint, len(notifs))
+	var commentIDs []uint
 	for i, n := range notifs {
 		senderIDs[i] = n.SenderID
+		if n.Type == "comment" {
+			commentIDs = append(commentIDs, n.TargetID)
+		}
 	}
 
-	senders, _ := s.repo.GetSendersByNotificationIDs(ctx, senderIDs)
+	accounts, err := s.repo.GetAccountsByIDs(ctx, senderIDs)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	senders := make(map[uint]*models.Account, len(accounts))
+	for _, account := range accounts {
+		senders[account.ID] = account
+	}
+
+	var commentVideos map[uint]uint
+	if len(commentIDs) > 0 {
+		commentVideos, err = s.repo.GetVideosByCommentIDs(ctx, commentIDs)
+		if err != nil {
+			return nil, nil, false, err
+		}
+	}
 
 	items := make([]*NotificationItem, len(notifs))
 	for i, n := range notifs {
 		sender := senders[n.SenderID]
-		var senderBrief *NotificationUserBrief
+		senderBrief := &NotificationUserBrief{ID: n.SenderID}
 		if sender != nil {
-			senderBrief = &NotificationUserBrief{
-				ID:        sender.ID,
-				Username:  sender.Username,
-				AvatarURL: sender.AvatarURL,
-			}
+			senderBrief.Username = sender.Username
+			senderBrief.AvatarURL = sender.AvatarURL
+		}
+
+		var videoID uint
+		switch n.Type {
+		case "like":
+			videoID = n.TargetID
+		case "comment":
+			videoID = commentVideos[n.TargetID]
 		}
 		items[i] = &NotificationItem{
-			ID:      n.ID,
-			Sender:  senderBrief,
-			Type:    n.Type,
-			TargetID: n.TargetID,
-			Content: n.Content,
-			IsRead:  n.IsRead,
+			ID:        n.ID,
+			Sender:    senderBrief,
+			Type:      n.Type,
+			TargetID:  n.TargetID,
+			VideoID:   videoID,
+			Content:   n.Content,
+			IsRead:    n.IsRead,
 			CreatedAt: n.CreatedAt,
 		}
 	}
@@ -100,13 +125,14 @@ func (s *NotificationService) CountUnread(ctx context.Context, userID uint) (int
 }
 
 type NotificationItem struct {
-	ID        uint       `json:"id"`
+	ID        uint                   `json:"id"`
 	Sender    *NotificationUserBrief `json:"sender"`
-	Type      string     `json:"type"`
-	TargetID  uint       `json:"target_id"`
-	Content   string     `json:"content"`
-	IsRead    bool       `json:"is_read"`
-	CreatedAt time.Time  `json:"created_at"`
+	Type      string                 `json:"type"`
+	TargetID  uint                   `json:"target_id"`
+	VideoID   uint                   `json:"video_id,omitempty"`
+	Content   string                 `json:"content"`
+	IsRead    bool                   `json:"is_read"`
+	CreatedAt time.Time              `json:"created_at"`
 }
 
 type NotificationUserBrief struct {

@@ -1,12 +1,21 @@
 <script setup lang="ts">
-import { ref, onMounted, computed } from 'vue'
+import { ref, onMounted, computed, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import SideBar from './components/layout/SideBar.vue'
 import BottomNav from './components/layout/BottomNav.vue'
 import { useLayoutStore } from './stores/layout'
+import { useAuthStore } from './stores/auth'
+import { useNotificationStore } from './stores/notification'
 
 const router = useRouter()
 const layoutStore = useLayoutStore()
+const authStore = useAuthStore()
+const notifications = useNotificationStore()
+
+watch([() => authStore.isLoggedIn, () => authStore.accessToken], ([loggedIn]) => {
+  notifications.disconnectSSE()
+  if (loggedIn) notifications.connectSSE()
+}, { immediate: true })
 
 const isMobile = ref(window.innerWidth < 1024)
 const currentRoute = computed(() => router.currentRoute.value.path)

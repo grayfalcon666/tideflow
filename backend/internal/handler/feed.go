@@ -1,10 +1,13 @@
 package handler
 
 import (
+	"errors"
+	"net/http"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
 
+	infraredis "tideflow/infra/redis"
 	"tideflow/internal/middleware"
 	"tideflow/internal/service"
 	"tideflow/pkg/response"
@@ -35,6 +38,10 @@ func (h *FeedHandler) ListLatest(c *gin.Context) {
 	}
 
 	videos, nextCursor, hasMore, err := h.feed.ListLatest(c.Request.Context(), cursor, limit)
+	if errors.Is(err, infraredis.ErrVideoCacheBusy) {
+		response.Error(c, http.StatusServiceUnavailable, 503, "视频服务繁忙，请稍后重试")
+		return
+	}
 	if err != nil {
 		response.InternalServerError(c, err)
 		return
@@ -81,6 +88,10 @@ func (h *FeedHandler) ListPopular(c *gin.Context) {
 	}
 
 	videos, nextCursor, hasMore, err := h.feed.ListPopular(c.Request.Context(), offset, limit, window)
+	if errors.Is(err, infraredis.ErrVideoCacheBusy) {
+		response.Error(c, http.StatusServiceUnavailable, 503, "视频服务繁忙，请稍后重试")
+		return
+	}
 	if err != nil {
 		response.InternalServerError(c, err)
 		return
@@ -114,6 +125,10 @@ func (h *FeedHandler) ListByFollowing(c *gin.Context) {
 	userID := middleware.GetUserID(c)
 
 	videos, nextCursor, hasMore, err := h.feed.ListByFollowing(c.Request.Context(), userID, cursor, limit)
+	if errors.Is(err, infraredis.ErrVideoCacheBusy) {
+		response.Error(c, http.StatusServiceUnavailable, 503, "视频服务繁忙，请稍后重试")
+		return
+	}
 	if err != nil {
 		response.InternalServerError(c, err)
 		return
@@ -151,6 +166,10 @@ func (h *FeedHandler) ListByTag(c *gin.Context) {
 	}
 
 	videos, nextCursor, hasMore, err := h.feed.ListByTag(c.Request.Context(), tag, cursor, limit)
+	if errors.Is(err, infraredis.ErrVideoCacheBusy) {
+		response.Error(c, http.StatusServiceUnavailable, 503, "视频服务繁忙，请稍后重试")
+		return
+	}
 	if err != nil {
 		response.InternalServerError(c, err)
 		return

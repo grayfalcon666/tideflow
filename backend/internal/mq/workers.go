@@ -2,7 +2,6 @@ package mq
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log"
 	"time"
@@ -662,9 +661,9 @@ func (w *OutboxWorker) processOutbox(ctx context.Context) {
 				log.Printf("failed to publish video.publish event for msg %d: %v", m.ID, err)
 			}
 			syncEvent := VideoUpsertDeleteEvent{
-				EventID:   fmt.Sprintf("%d", m.ID),
-				VideoID:   m.VideoID,
-				AuthorID:  m.AuthorID,
+				EventID:    fmt.Sprintf("%d", m.ID),
+				VideoID:    m.VideoID,
+				AuthorID:   m.AuthorID,
 				OccurredAt: time.Now().UnixMilli(),
 			}
 			if err := w.mq.Publish(ctx, "search.events", "search.sync", syncEvent); err != nil {
@@ -814,169 +813,59 @@ func (w *SearchWorker) handleVideoDelete(ctx context.Context, d amqp.Delivery) {
 	d.Ack(false)
 }
 
-type SSEHub struct {
-	clients    map[uint]chan string
-	broadcast  chan hubMessage
-	register   chan *hubClient
-	unregister chan uint
-}
-
-type hubClient struct {
-	userID uint
-	ch     chan string
-}
-
-type hubMessage struct {
-	userID uint
-	data   string
-}
-
-func NewSSEHub() *SSEHub {
-	return &SSEHub{
-		clients:    make(map[uint]chan string),
-		broadcast: make(chan hubMessage),
-		register:  make(chan *hubClient),
-		unregister: make(chan uint),
-	}
-}
-
-func (h *SSEHub) Run() {
-	for {
-		select {
-		case c := <-h.register:
-			h.clients[c.userID] = c.ch
-		case userID := <-h.unregister:
-			if ch, ok := h.clients[userID]; ok {
-				close(ch)
-				delete(h.clients, userID)
-			}
-		case m := <-h.broadcast:
-			if ch, ok := h.clients[m.userID]; ok {
-				select {
-				case ch <- m.data:
-				default:
-				}
-			}
-		}
-	}
-}
-
-func (h *SSEHub) Push(userID uint, data string) {
-	h.broadcast <- hubMessage{userID: userID, data: data}
-}
-
-func (h *SSEHub) Register(userID uint) chan string {
-	ch := make(chan string, 256)
-	h.register <- &hubClient{userID: userID, ch: ch}
-	return ch
-}
-
-func (h *SSEHub) Unregister(userID uint) {
-	h.unregister <- userID
-}
-
 type NotificationWorker struct {
-	mq    *MQ
-	hub   *SSEHub
-	repo  *repository.Repository
+	mq   *MQ
+	rdb  *goredis.Client
+	repo *repository.Repository
 }
 
-func NewNotificationWorker(mq *MQ, hub *SSEHub, repo *repository.Repository) *NotificationWorker {
-	return &NotificationWorker{mq: mq, hub: hub, repo: repo}
+func NewNotificationWorker(mq *MQ, rdb *goredis.Client, repo *repository.Repository) *NotificationWorker {
+	return &NotificationWorker{mq: mq, rdb: rdb, repo: repo}
 }
 
 func (w *NotificationWorker) Start(ctx context.Context) error {
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			default:
-			}
-
-			msgs, err := w.mq.Consume("notification.like.queue")
-			if err != nil {
-				log.Printf("failed to consume notification.like.queue: %v", err)
-				time.Sleep(time.Second)
-				continue
-			}
-
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case d, more := <-msgs:
-					if !more {
-						log.Println("notification.like.queue channel closed, reopening")
-						break
-					}
-					w.handleLikeNotification(ctx, d)
-				}
-			}
-		}
-	}()
-
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			default:
-			}
-
-			msgs, err := w.mq.Consume("notification.comment.queue")
-			if err != nil {
-				log.Printf("failed to consume notification.comment.queue: %v", err)
-				time.Sleep(time.Second)
-				continue
-			}
-
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case d, more := <-msgs:
-					if !more {
-						log.Println("notification.comment.queue channel closed, reopening")
-						break
-					}
-					w.handleCommentNotification(ctx, d)
-				}
-			}
-		}
-	}()
-
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			default:
-			}
-
-			msgs, err := w.mq.Consume("notification.follow.queue")
-			if err != nil {
-				log.Printf("failed to consume notification.follow.queue: %v", err)
-				time.Sleep(time.Second)
-				continue
-			}
-
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case d, more := <-msgs:
-					if !more {
-						log.Println("notification.follow.queue channel closed, reopening")
-						break
-					}
-					w.handleFollowNotification(ctx, d)
-				}
-			}
-		}
-	}()
-
+	go w.consume(ctx, "notification.like.queue", w.handleLikeNotification)
+	go w.consume(ctx, "notification.comment.queue", w.handleCommentNotification)
+	go w.consume(ctx, "notification.follow.queue", w.handleFollowNotification)
 	return nil
+}
+
+func (w *NotificationWorker) consume(ctx context.Context, queue string, handle func(context.Context, amqp.Delivery)) {
+	for ctx.Err() == nil {
+		msgs, err := w.mq.Consume(queue)
+		if err != nil {
+			log.Printf("failed to consume %s: %v", queue, err)
+		} else {
+		deliveries:
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case d, ok := <-msgs:
+					if !ok {
+						break deliveries
+					}
+					handle(ctx, d)
+				}
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func (w *NotificationWorker) saveAndSignal(ctx context.Context, notif *models.Notification) {
+	if err := w.repo.CreateNotification(ctx, notif); err != nil {
+		log.Printf("failed to save %s notification: %v", notif.Type, err)
+		return
+	}
+	if err := w.rdb.Publish(ctx, notificationChannel, notif.RecipientID).Err(); err != nil {
+		log.Printf("failed to signal notification %d: %v", notif.ID, err)
+	}
 }
 
 func (w *NotificationWorker) handleLikeNotification(ctx context.Context, d amqp.Delivery) {
@@ -1011,19 +900,7 @@ func (w *NotificationWorker) handleLikeNotification(ctx context.Context, d amqp.
 		IsRead:      false,
 		CreatedAt:   time.Now(),
 	}
-	if err := w.repo.CreateNotification(ctx, notif); err != nil {
-		log.Printf("failed to create like notification: %v", err)
-	}
-
-	// SSE 推送
-	msg, _ := json.Marshal(map[string]interface{}{
-		"type":      "like",
-		"user_id":   e.UserID,
-		"video_id":  e.VideoID,
-		"content":   content,
-		"occurred_at": e.OccurredAt,
-	})
-	w.hub.Push(video.AuthorID, string(msg))
+	w.saveAndSignal(ctx, notif)
 
 	d.Ack(false)
 }
@@ -1063,21 +940,7 @@ func (w *NotificationWorker) handleCommentNotification(ctx context.Context, d am
 		IsRead:      false,
 		CreatedAt:   time.Now(),
 	}
-	if err := w.repo.CreateNotification(ctx, notif); err != nil {
-		log.Printf("failed to create comment notification: %v", err)
-	}
-
-	// SSE 推送
-	msg, _ := json.Marshal(map[string]interface{}{
-		"type":       "comment",
-		"user_id":    e.AuthorID,
-		"username":   e.Username,
-		"video_id":   e.VideoID,
-		"comment_id": e.CommentID,
-		"content":    e.Content,
-		"occurred_at": e.OccurredAt,
-	})
-	w.hub.Push(video.AuthorID, string(msg))
+	w.saveAndSignal(ctx, notif)
 
 	d.Ack(false)
 }
@@ -1101,19 +964,7 @@ func (w *NotificationWorker) handleFollowNotification(ctx context.Context, d amq
 		IsRead:      false,
 		CreatedAt:   time.Now(),
 	}
-	if err := w.repo.CreateNotification(ctx, notif); err != nil {
-		log.Printf("failed to create follow notification: %v", err)
-	}
-
-	// SSE 推送
-	msg, _ := json.Marshal(map[string]interface{}{
-		"type":       "follow",
-		"user_id":    e.FollowerID,
-		"vlogger_id": e.VloggerID,
-		"content":    content,
-		"occurred_at": e.OccurredAt,
-	})
-	w.hub.Push(e.VloggerID, string(msg))
+	w.saveAndSignal(ctx, notif)
 
 	d.Ack(false)
 }

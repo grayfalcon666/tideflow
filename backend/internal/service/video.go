@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"time"
 
+	"gorm.io/gorm"
+
 	infraredis "tideflow/infra/redis"
 	"tideflow/internal/models"
 	"tideflow/internal/mq"
@@ -124,7 +126,7 @@ func (s *VideoService) PublishVideo(ctx context.Context, authorID uint, username
 		CreateTime:  time.Now(),
 		UpdateTime:  time.Now(),
 	}
-	if err := s.repo.CreateVideo(ctx, video); err != nil {
+	if err := s.repo.CreateVideoWithRegistration(ctx, video, s.cache.RegisterVideoID); err != nil {
 		return 0, err
 	}
 
@@ -151,18 +153,12 @@ func (s *VideoService) PublishVideo(ctx context.Context, authorID uint, username
 	return video.ID, nil
 }
 
-func (s *VideoService) GetVideoByIDUnscoped(ctx context.Context, id uint) (*models.Video, error) {
-	return s.repo.GetVideoByIDUnscoped(ctx, id)
-}
-
 func (s *VideoService) GetVideoByID(ctx context.Context, id uint) (*models.Video, error) {
-	video, err := s.cache.GetVideoDetail(ctx, id, func(ctx context.Context, id uint) (*models.Video, error) {
-		return s.repo.GetVideoByID(ctx, id)
-	})
-	if err != nil {
+	video, err := s.cache.GetVideoDetail(ctx, id, s.repo.GetVideoByIDUnscoped)
+	if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && video == nil) {
 		return nil, ErrVideoNotFound
 	}
-	return video, nil
+	return video, err
 }
 
 func (s *VideoService) GetVideosByIDs(ctx context.Context, ids []uint) ([]*models.Video, error) {

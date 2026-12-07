@@ -92,12 +92,6 @@ func TestConstants(t *testing.T) {
 	if sfLabelTTL != 30*time.Second {
 		t.Errorf("sfLabelTTL = %v, want 30s", sfLabelTTL)
 	}
-	if sfPollInterval != 100*time.Millisecond {
-		t.Errorf("sfPollInterval = %v, want 100ms", sfPollInterval)
-	}
-	if sfPollTimeout != 2*time.Second {
-		t.Errorf("sfPollTimeout = %v, want 2s", sfPollTimeout)
-	}
 	if followCacheTTL != 24*time.Hour {
 		t.Errorf("followCacheTTL = %v, want 24h", followCacheTTL)
 	}

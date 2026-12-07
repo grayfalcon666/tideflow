@@ -2,6 +2,7 @@ package handler
 
 import (
 	"io"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -34,22 +35,28 @@ func (h *SSEHandler) Stream(c *gin.Context) {
 		return
 	}
 
-	ch := h.hub.Register(userID.(uint))
+	ch, unregister := h.hub.Register(userID.(uint))
+	defer unregister()
+	heartbeat := time.NewTicker(20 * time.Second)
+	defer heartbeat.Stop()
 
 	c.Header("Content-Type", "text/event-stream")
-	c.Header("Cache-Control", "no-cache")
-	c.Header("Connection", "keep-alive")
+	c.Header("Cache-Control", "no-cache, no-transform")
+	c.Header("X-Accel-Buffering", "no")
+	c.Writer.Flush()
 
 	c.Stream(func(w io.Writer) bool {
 		select {
-		case data, ok := <-ch:
+		case _, ok := <-ch:
 			if !ok {
 				return false
 			}
-			c.SSEvent("message", data)
+			c.SSEvent("message", "refresh")
 			return true
+		case <-heartbeat.C:
+			_, err := io.WriteString(w, ": keep-alive\n\n")
+			return err == nil
 		case <-c.Request.Context().Done():
-			h.hub.Unregister(userID.(uint))
 			return false
 		}
 	})

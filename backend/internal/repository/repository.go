@@ -70,6 +70,23 @@ func (r *Repository) CreateVideo(ctx context.Context, video *models.Video) error
 	return r.db.WithContext(ctx).Create(video).Error
 }
 
+// CreateVideoWithRegistration registers the generated ID before the video becomes visible.
+func (r *Repository) CreateVideoWithRegistration(ctx context.Context, video *models.Video, register func(context.Context, uint) error) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := New(tx).CreateVideo(ctx, video); err != nil {
+			return err
+		}
+		return register(ctx, video.ID)
+	})
+}
+
+func (r *Repository) ListVideoIDs(ctx context.Context, after uint, limit int) ([]uint, error) {
+	var ids []uint
+	err := r.db.WithContext(ctx).Unscoped().Model(&models.Video{}).
+		Where("id > ?", after).Order("id").Limit(limit).Pluck("id", &ids).Error
+	return ids, err
+}
+
 func (r *Repository) GetVideoByID(ctx context.Context, id uint) (*models.Video, error) {
 	var video models.Video
 	err := r.db.WithContext(ctx).First(&video, id).Error
@@ -510,26 +527,17 @@ func (r *Repository) CountUnreadNotifications(ctx context.Context, userID uint) 
 	return count, err
 }
 
-func (r *Repository) GetSendersByNotificationIDs(ctx context.Context, ids []uint) (map[uint]*models.Account, error) {
-	var notifs []*models.Notification
-	err := r.db.WithContext(ctx).Where("id IN ?", ids).Find(&notifs).Error
+func (r *Repository) GetVideosByCommentIDs(ctx context.Context, ids []uint) (map[uint]uint, error) {
+	var comments []models.Comment
+	err := r.db.WithContext(ctx).Unscoped().Select("id", "video_id").Where("id IN ?", ids).Find(&comments).Error
 	if err != nil {
 		return nil, err
 	}
-	senderIDs := make([]uint, len(notifs))
-	for i, n := range notifs {
-		senderIDs[i] = n.SenderID
+	videos := make(map[uint]uint, len(comments))
+	for _, comment := range comments {
+		videos[comment.ID] = comment.VideoID
 	}
-	var accounts []*models.Account
-	err = r.db.WithContext(ctx).Where("id IN ?", senderIDs).Find(&accounts).Error
-	if err != nil {
-		return nil, err
-	}
-	result := make(map[uint]*models.Account)
-	for _, acc := range accounts {
-		result[acc.ID] = acc
-	}
-	return result, nil
+	return videos, nil
 }
 
 func (r *Repository) GetVideoAuthors(ctx context.Context, videoIDs []uint) (map[uint]*models.Account, error) {

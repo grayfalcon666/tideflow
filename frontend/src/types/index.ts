@@ -243,6 +243,7 @@ export interface Notification {
     avatar_url: string
   }
   target_id: number
+  video_id?: number
   target_title?: string
   target_cover?: string
   content: string
@@ -286,15 +287,6 @@ export interface TagListResp {
   items: Tag[]
   next_cursor: string | null
   has_more: boolean
-}
-
-// ============ SSE ============
-export interface SSENotification {
-  type: 'like' | 'comment' | 'follow'
-  sender_id: number
-  target_id: number
-  content: string
-  occurred_at: number
 }
 
 // ============ Note ============

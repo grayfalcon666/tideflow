@@ -2,8 +2,10 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -11,15 +13,15 @@ import (
 
 	goredis "github.com/redis/go-redis/v9"
 
+	infraredis "tideflow/infra/redis"
 	"tideflow/internal/models"
 	"tideflow/internal/repository"
-	infraredis "tideflow/infra/redis"
 )
 
 type FeedService struct {
-	repo    *repository.Repository
-	cache   *infraredis.Cache
-	rdb     *goredis.Client
+	repo       *repository.Repository
+	cache      *infraredis.Cache
+	rdb        *goredis.Client
 	bigVThresh int
 }
 
@@ -52,14 +54,11 @@ func (s *FeedService) ListLatest(ctx context.Context, cursor string, limit int) 
 	}
 
 	videos, err := s.cache.GetVideoByIDs(ctx, videoIDs)
-	if err != nil || len(videos) == 0 {
-		dbVideos, dbErr := s.repo.GetLatestVideos(ctx, before, limit+1)
-		if dbErr == nil {
-			s.enrichWithAccountData(ctx, dbVideos)
-		}
-		return dbVideos, nil, false, dbErr
+	if err != nil {
+		return nil, nil, false, err
 	}
 
+	videos = slices.DeleteFunc(videos, func(v *models.Video) bool { return v == nil })
 	hasMore := len(videos) > limit
 	if hasMore {
 		videos = videos[:limit]
@@ -95,7 +94,7 @@ func (s *FeedService) ListPopular(ctx context.Context, offset, limit int, window
 		for i := 0; i < minutes; i++ {
 			t, _ := time.Parse("200601021504", ts)
 			t = t.Add(-time.Duration(i) * time.Minute)
-			keyStr := infraredis.HotVideo("1m", t.Format("200601021504"))  // 固定1m，Worker写入的粒度
+			keyStr := infraredis.HotVideo("1m", t.Format("200601021504")) // 固定1m，Worker写入的粒度
 			keys[i] = keyStr
 
 			n, _ := s.rdb.ZCard(ctx, keyStr).Result()
@@ -217,7 +216,10 @@ func (s *FeedService) ListByFollowing(ctx context.Context, userID uint, cursor s
 		inboxIDs, _ := s.rdb.ZRevRange(ctx, infraredis.Inbox(userID), 0, 499).Result()
 		for _, idStr := range inboxIDs {
 			id, _ := strconv.ParseUint(idStr, 10, 64)
-			videos, _ := s.cache.GetVideoByIDs(ctx, []uint{uint(id)})
+			videos, err := s.cache.GetVideoByIDs(ctx, []uint{uint(id)})
+			if errors.Is(err, infraredis.ErrVideoCacheBusy) {
+				return nil, nil, false, err
+			}
 			if len(videos) > 0 && videos[0] != nil {
 				all = append(all, videoScore{videos[0], float64(videos[0].CreateTime.UnixMilli())})
 			}
@@ -227,6 +229,7 @@ func (s *FeedService) ListByFollowing(ctx context.Context, userID uint, cursor s
 		if len(bigVs) > 0 {
 			var wg sync.WaitGroup
 			var mu sync.Mutex
+			var loadErr error
 			for _, bvID := range bigVs {
 				wg.Add(1)
 				go func(bvID uint) {
@@ -240,8 +243,11 @@ func (s *FeedService) ListByFollowing(ctx context.Context, userID uint, cursor s
 						id, _ := strconv.ParseUint(idStr, 10, 64)
 						videoIDs = append(videoIDs, uint(id))
 					}
-					videos, _ := s.cache.GetVideoByIDs(ctx, videoIDs)
+					videos, err := s.cache.GetVideoByIDs(ctx, videoIDs)
 					mu.Lock()
+					if errors.Is(err, infraredis.ErrVideoCacheBusy) {
+						loadErr = err
+					}
 					for _, v := range videos {
 						if v != nil {
 							all = append(all, videoScore{v, float64(v.CreateTime.UnixMilli())})
@@ -251,6 +257,9 @@ func (s *FeedService) ListByFollowing(ctx context.Context, userID uint, cursor s
 				}(bvID)
 			}
 			wg.Wait()
+			if loadErr != nil {
+				return nil, nil, false, loadErr
+			}
 		}
 	}
 
@@ -291,7 +300,10 @@ func (s *FeedService) ListByFollowing(ctx context.Context, userID uint, cursor s
 	// 合并冷缓存数据
 	for _, idStr := range cached {
 		id, _ := strconv.ParseUint(idStr, 10, 64)
-		videos, _ := s.cache.GetVideoByIDs(ctx, []uint{uint(id)})
+		videos, err := s.cache.GetVideoByIDs(ctx, []uint{uint(id)})
+		if errors.Is(err, infraredis.ErrVideoCacheBusy) {
+			return nil, nil, false, err
+		}
 		if len(videos) > 0 && videos[0] != nil {
 			all = append(all, videoScore{videos[0], float64(videos[0].CreateTime.UnixMilli())})
 		}
@@ -408,11 +420,11 @@ func (s *FeedService) ListByTag(ctx context.Context, tag string, cursor string, 
 	}
 
 	videos, err := s.cache.GetVideoByIDs(ctx, videoIDs)
-	if err != nil || len(videos) == 0 {
-		dbVideos, dbErr := s.repo.GetVideosByIDs(ctx, videoIDs)
-		return dbVideos, nil, false, dbErr
+	if err != nil {
+		return nil, nil, false, err
 	}
 
+	videos = slices.DeleteFunc(videos, func(v *models.Video) bool { return v == nil })
 	hasMore := len(videos) > limit
 	if hasMore {
 		videos = videos[:limit]

@@ -34,8 +34,8 @@ const notifColor = (type: string) => {
 const handleNotifClick = (n: Notification) => {
   if (n.type === 'follow') {
     if (n.sender) router.push(`/u/${n.sender.id}`)
-  } else if (n.target_id) {
-    router.push(`/video/${n.target_id}`)
+  } else if (n.video_id) {
+    router.push(`/video/${n.video_id}`)
   }
   if (!n.is_read) {
     notifStore.markRead([n.id])

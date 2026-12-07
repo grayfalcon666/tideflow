@@ -108,18 +108,34 @@ func TestGetLikeNotFound(t *testing.T) {
 	}
 }
 
-func TestDeleteLike(t *testing.T) {
-	gormDB, mock := newMockDB(t)
-	repo := New(gormDB)
+func TestUpdateLikeStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		rowsAffected int64
+		wantChanged  bool
+	}{
+		{name: "cancel active like", rowsAffected: 1, wantChanged: true},
+		{name: "no active like", rowsAffected: 0, wantChanged: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gormDB, mock := newMockDB(t)
+			repo := New(gormDB)
 
-	mock.ExpectBegin()
-	mock.ExpectExec("DELETE FROM `likes`").
-		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectCommit()
+			mock.ExpectExec(`^UPDATE likes SET status = \? WHERE video_id = \? AND account_id = \? AND status != \?$`).
+				WithArgs(int8(0), uint(10), uint(1), int8(0)).
+				WillReturnResult(sqlmock.NewResult(0, tc.rowsAffected))
 
-	err := repo.DeleteLike(context.Background(), 10, 1)
-	if err != nil {
-		t.Errorf("unexpected error: %v", err)
+			changed, err := repo.UpdateLikeStatus(context.Background(), 10, 1, 0)
+			if err != nil {
+				t.Fatalf("UpdateLikeStatus: %v", err)
+			}
+			if changed != tc.wantChanged {
+				t.Errorf("changed = %t, want %t", changed, tc.wantChanged)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 

@@ -56,9 +56,10 @@ func main() {
 	}
 
 	rdb := redis.NewClient(&redis.Options{
-		Addr:     cfg.Redis.Host,
-		Password: cfg.Redis.Password,
-		DB:       cfg.Redis.DB,
+		Addr:                  cfg.Redis.Host,
+		Password:              cfg.Redis.Password,
+		DB:                    cfg.Redis.DB,
+		ContextTimeoutEnabled: true,
 	})
 
 	mqInstance, err := mq.NewMQ(&cfg.RabbitMQ)
@@ -71,6 +72,11 @@ func main() {
 
 	repo := repository.New(db)
 	cache.SetRepo(repo)
+	bloomCtx, cancelBloom := context.WithTimeout(context.Background(), 30*time.Second)
+	if err := cache.InitVideoBloom(bloomCtx); err != nil {
+		log.Printf("warning: video Bloom filter initialization failed: %v", err)
+	}
+	cancelBloom()
 	authSvc := service.NewAuthService(repo, cfg.JWT.Secret, cfg.JWT.AccessExpiry, cfg.JWT.RefreshExpiry)
 	userSvc := service.NewUserService(repo, cfg.BigVThreshold, mqInstance)
 	videoSvc := service.NewVideoService(repo, cache, cfg.BigVThreshold, cfg.Upload.Dir, mqInstance)
@@ -124,7 +130,9 @@ func main() {
 	historyHandler := handler.NewHistoryHandler(historySvc)
 
 	hub := mq.NewSSEHub()
-	go hub.Run()
+	sseCtx, stopSSE := context.WithCancel(context.Background())
+	defer stopSSE()
+	go hub.Listen(sseCtx, rdb)
 	sseHandler := handler.NewSSEHandler(hub)
 
 	router := setupRouter(authMw, rateLimitMw, authHandler, userHandler, videoHandler, feedHandler, interactionHandler, msgHandler, notifHandler, sseHandler, tagHandler, noteHandler, wordbankHandler, searchHandler, learningHandler, adminVocabHandler, historyHandler, cfg)
@@ -146,6 +154,8 @@ func main() {
 	<-quit
 
 	log.Println("shutting down server...")
+	stopSSE()
+	hub.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -189,7 +199,10 @@ func setupRouter(
 ) *gin.Engine {
 	r := gin.New()
 	// Recovery 必须在最外层：panic 时返回 JSON 通用 500 + 结构化日志
-	r.Use(middleware.Recovery(), gin.Logger())
+	r.Use(middleware.Recovery(), gin.LoggerWithConfig(gin.LoggerConfig{
+		// EventSource supplies the access token in the query string.
+		SkipPaths: []string{"/api/v1/notifications/stream"},
+	}))
 	r.Use(cors.New(cors.Config{
 		AllowAllOrigins:  true,
 		AllowMethods:     []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},

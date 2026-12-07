@@ -1,13 +1,16 @@
 package handler
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"path/filepath"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
 
+	infraredis "tideflow/infra/redis"
 	"tideflow/internal/middleware"
 	"tideflow/internal/service"
 	"tideflow/pkg/media"
@@ -160,18 +163,23 @@ func (h *VideoHandler) GetVideo(c *gin.Context) {
 
 	video, err := h.video.GetVideoByID(c.Request.Context(), uint(id))
 	if err != nil {
-		// 尝试 Unscoped 查询，判断是否为已删除视频
-		deletedVideo, deletedErr := h.video.GetVideoByIDUnscoped(c.Request.Context(), uint(id))
-		if deletedErr == nil && deletedVideo.DeletedAt.Valid {
-			response.Success(c, gin.H{
-				"id":         deletedVideo.ID,
-				"is_deleted": true,
-				"title":      deletedVideo.Title,
-				"author_id":  deletedVideo.AuthorID,
-			})
-			return
+		switch {
+		case errors.Is(err, service.ErrVideoNotFound):
+			response.NotFound(c, "video not found")
+		case errors.Is(err, infraredis.ErrVideoCacheBusy):
+			response.Error(c, http.StatusServiceUnavailable, 503, "视频服务繁忙，请稍后重试")
+		default:
+			response.InternalServerError(c, err)
 		}
-		response.NotFound(c, "video not found")
+		return
+	}
+	if video.DeletedAt.Valid {
+		response.Success(c, gin.H{
+			"id":         video.ID,
+			"is_deleted": true,
+			"title":      video.Title,
+			"author_id":  video.AuthorID,
+		})
 		return
 	}
 

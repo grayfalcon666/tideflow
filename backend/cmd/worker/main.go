@@ -34,9 +34,9 @@ func main() {
 	}
 
 	rdb := redis.NewClient(&redis.Options{
-		Addr: cfg.Redis.Host,
+		Addr:     cfg.Redis.Host,
 		Password: cfg.Redis.Password,
-		DB:   cfg.Redis.DB,
+		DB:       cfg.Redis.DB,
 	})
 
 	mqInstance, err := mq.NewMQ(&cfg.RabbitMQ)
@@ -80,11 +80,8 @@ func main() {
 		ow.Start(ctx)
 	}()
 
-	hub := mq.NewSSEHub()
-	go hub.Run()
-
 	go func() {
-		nw := mq.NewNotificationWorker(mqInstance, hub, repo)
+		nw := mq.NewNotificationWorker(mqInstance, rdb, repo)
 		nw.Start(ctx)
 	}()
 

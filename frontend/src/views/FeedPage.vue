@@ -8,8 +8,6 @@ import ShareMenu from '../components/video/ShareMenu.vue'
 import BottomNav from '../components/layout/BottomNav.vue'
 import { useVideoControls } from '../composables/useVideoControls'
 import { useFeedStore, type FeedTab } from '../stores/feed'
-import { useAuthStore } from '../stores/auth'
-import { useNotificationStore } from '../stores/notification'
 import { useSettingsStore } from '../stores/settings'
 import * as noteService from '../services/note'
 import * as videoService from '../services/video'
@@ -18,8 +16,6 @@ import type { VideoItem, RawNote } from '../types'
 
 const router = useRouter()
 const feedStore = useFeedStore()
-const authStore = useAuthStore()
-const notifStore = useNotificationStore()
 const settingsStore = useSettingsStore()
 
 const isMobile = ref(window.innerWidth < 1024)
@@ -249,9 +245,6 @@ onMounted(() => {
   }
   loadData()
   window.addEventListener('keydown', onKeyDown)
-  if (authStore.isLoggedIn) {
-    notifStore.connectSSE()
-  }
 
   window.addEventListener('resize', onResize)
 
